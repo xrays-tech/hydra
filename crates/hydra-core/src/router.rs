@@ -244,12 +244,32 @@ fn resolve_impl(
     // `ExclusionReason`.
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut excluded: Vec<ExcludedCandidate> = Vec::new();
+    let mut dead_candidates: Vec<crate::model::DeadCandidate> = Vec::new();
     for pid in intersection {
-        if breaker.dead_tier(&pid, model_key).is_some() {
+        if let Some(tier) = breaker.dead_tier(&pid, model_key) {
+            // Preserve the historical attribution (a dead provider is reported
+            // as `breaker_dead`, even if it is also keyless/soft-disabled), but
+            // offer it to the real-traffic canary only when it passes the same
+            // static gates a live candidate would: a keyless or weight-0 row
+            // cannot serve a request.
             excluded.push(ExcludedCandidate {
-                provider_id: pid,
+                provider_id: pid.clone(),
                 reason: ExclusionReason::BreakerDead,
             });
+            if cfg.provider_keys.get(&pid).is_some_and(|k| !k.is_empty()) {
+                if let Some(p) = cfg.providers.get(&pid) {
+                    if p.weight > 0 {
+                        dead_candidates.push(crate::model::DeadCandidate {
+                            candidate: Candidate {
+                                provider_id: pid,
+                                endpoint: p.endpoint.clone(),
+                                weight: p.weight,
+                            },
+                            tier,
+                        });
+                    }
+                }
+            }
             continue;
         }
         if !cfg.provider_keys.get(&pid).is_some_and(|k| !k.is_empty()) {
@@ -296,9 +316,11 @@ fn resolve_impl(
     // (5) Deterministic order (set only — SWRR ordering is the caller's step).
     candidates.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
     excluded.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+    dead_candidates.sort_by(|a, b| a.candidate.provider_id.cmp(&b.candidate.provider_id));
     Ok(ResolveOutcome {
         candidates,
         excluded,
+        dead_candidates,
     })
 }
 

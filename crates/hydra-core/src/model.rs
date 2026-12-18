@@ -353,6 +353,16 @@ pub struct ExcludedCandidate {
     pub reason: ExclusionReason,
 }
 
+/// A statically-eligible candidate that the breaker currently excludes, kept
+/// separately from `excluded` so the shell can offer at most one real-traffic
+/// canary attempt without re-running the authorization/key/weight pipeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadCandidate {
+    pub candidate: Candidate,
+    /// The scope that excluded it (`host` dominates `pair`).
+    pub tier: crate::breaker::DeadTier,
+}
+
 /// The full result of [`crate::router::resolve_detailed`]: the candidates plus
 /// the providers that were filtered out on the way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +370,10 @@ pub struct ResolveOutcome {
     pub candidates: Vec<Candidate>,
     /// Deterministically ordered by `provider_id` (same rule as `candidates`).
     pub excluded: Vec<ExcludedCandidate>,
+    /// Dead-but-otherwise-eligible candidates, each carrying its tier. Sorted
+    /// by `candidate.provider_id`; empty when no authorized provider is dead.
+    #[serde(default)]
+    pub dead_candidates: Vec<DeadCandidate>,
 }
 
 /// Why routing failed. Maps to HTTP statuses by the proxy shell

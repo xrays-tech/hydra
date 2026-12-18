@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 
-use hydra_core::breaker::{Breaker, BreakerConfig};
+use hydra_core::breaker::{Breaker, BreakerConfig, BreakerView, DeadTier};
 use hydra_core::config::{ConfigData, ModelProvider};
 use hydra_core::model::{Provider, RouteError, Tenant};
 use hydra_core::router::CatalogEntry;
@@ -702,4 +702,70 @@ fn resolve_detailed_separates_a_deliberate_disable_from_a_bad_weight() {
         vec![("p_b".to_string(), "invalid_weight")],
         "a negative weight is a fault, not a choice"
     );
+}
+
+struct PairOnlyBreaker(HashSet<(String, String)>);
+
+impl BreakerView for PairOnlyBreaker {
+    fn dead_tier(&self, provider_id: &str, model_key: &str) -> Option<DeadTier> {
+        self.0
+            .contains(&(provider_id.to_string(), model_key.to_string()))
+            .then_some(DeadTier::Pair)
+    }
+}
+
+fn pair_breaker(dead: &[(&str, &str)]) -> PairOnlyBreaker {
+    PairOnlyBreaker(
+        dead.iter()
+            .map(|(p, m)| (p.to_string(), m.to_string()))
+            .collect(),
+    )
+}
+
+#[test]
+fn dead_pair_is_exposed_as_a_typed_canary_candidate() {
+    let cfg = base_cfg();
+    let tenant = tenant();
+    let b = pair_breaker(&[("p_c", "gpt-4o")]);
+    let out = resolve_detailed(&cfg, &b, &tenant, "gpt-4o").expect("live siblings resolve");
+    assert_eq!(out.candidates.len(), 2);
+    assert_eq!(
+        excluded_reasons(&out),
+        vec![("p_c".to_string(), "breaker_dead")]
+    );
+    assert_eq!(out.dead_candidates.len(), 1);
+    assert_eq!(out.dead_candidates[0].candidate.provider_id, "p_c");
+    assert_eq!(
+        out.dead_candidates[0].tier,
+        hydra_core::breaker::DeadTier::Pair
+    );
+    assert_eq!(
+        resolve(&cfg, &b, &tenant, "gpt-4o").unwrap().len(),
+        2,
+        "the thin wrapper still returns only LIVE candidates"
+    );
+}
+
+#[test]
+fn dead_candidates_still_require_key_and_positive_weight() {
+    let mut cfg = base_cfg();
+    cfg.provider_keys.remove("p_b");
+    cfg.providers.insert("p_c".into(), provider("p_c", 0));
+    let tenant = tenant();
+    let b = pair_breaker(&[("p_b", "gpt-4o"), ("p_c", "gpt-4o")]);
+    let out = resolve_detailed(&cfg, &b, &tenant, "gpt-4o").expect("resolves");
+    assert!(
+        out.dead_candidates.is_empty(),
+        "keyless/soft-disabled cannot canary"
+    );
+    assert_eq!(
+        excluded_reasons(&out),
+        vec![
+            ("p_b".to_string(), "breaker_dead"),
+            ("p_c".to_string(), "breaker_dead"),
+        ],
+        "the historical attribution is preserved"
+    );
+    let live = resolve(&cfg, &b, &tenant, "gpt-4o").expect("p_a is still live");
+    assert_eq!(resolve_set(&live), HashSet::from(["p_a".to_string()]));
 }

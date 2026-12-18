@@ -46,6 +46,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -59,6 +60,7 @@ CH_PORT_A, CH_PORT_B = 18897, 18896
 # make each leg independent.
 CH_PORT_C, CH_PORT_D = 18895, 18894
 TOKEN = "hydra-ch-wire-admin-2026"
+CLIENT_KEY = None
 
 failures = []
 
@@ -200,6 +202,7 @@ def stop(proc):
 
 
 def seed(admin=ADMIN):
+    global CLIENT_KEY
     for path, payload in (
         ("/providers", {"id": "p1", "key": "p1", "name": "P",
                         "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -209,7 +212,8 @@ def seed(admin=ADMIN):
         ("/provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up",
                             "created_at": ""}),
         ("/tenants", {"id": "t1", "name": "T", "domain": "wire.local",
-                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                      "enabled": True, "cert_key": None, "cert_file": None,
+                      "created_at": "", "updated_at": ""}),
         ("/tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                                "created_at": "", "updated_at": ""}),
         ("/tenant-models", {"id": "tm1", "tenant_id": "t1", "model_key": "echo",
@@ -218,6 +222,10 @@ def seed(admin=ADMIN):
         st, out = call("POST", f"http://127.0.0.1:{admin}/api/v1{path}", token=TOKEN, body=payload)
         if st not in (200, 201):
             raise SystemExit(f"[ch-wire] CANNOT VERIFY: seeding {path} -> {st} {out[:160]}")
+    admin_call = lambda m, p, b=None: call(m, f"http://127.0.0.1:{admin}/api/v1{p}",
+                                            token=TOKEN, body=b)
+    CLIENT_KEY = seed_tenant_access(admin_call, call, data_url=admin + 1, tenant_id="t1",
+                                    domain="wire.local")["client_key"]
     call("POST", f"http://127.0.0.1:{admin}/api/v1/reload", token=TOKEN, body={})
     time.sleep(0.3)
 
@@ -226,7 +234,7 @@ def proxied(data=DATA):
     # The Host header selects the tenant (`resolve_tenant`); without it every request is a
     # `404 unknown_domain` and the sink never sees a row (the same harness bug this session
     # has hit before).
-    return call("POST", f"http://127.0.0.1:{data}/v1/chat/completions", token="sk-tenant-1",
+    return call("POST", f"http://127.0.0.1:{data}/v1/chat/completions", token=CLIENT_KEY,
                 host="wire.local",
                 body={"model": "echo", "messages": [{"role": "user", "content": "hi"}]})
 
@@ -315,12 +323,13 @@ def main():
         check("W2: the token counts are JSON numbers with the upstream's values",
               row.get("tokens_in") == 5 and row.get("tokens_out") == 8,
               f"tokens_in={row.get('tokens_in')!r} tokens_out={row.get('tokens_out')!r}")
-        # The tenant's own key must never be written in the clear — `mask_key` for an
-        # 11-character key (`sk-tenant-1`) keeps the first 2 and last 2.
+        # The tenant's own key must never be written in the clear. `mask_key` keeps the
+        # first 10 and last 4 characters for a minted `hk_...` key.
+        masked = CLIENT_KEY[:10] + "*" * (len(CLIENT_KEY) - 14) + CLIENT_KEY[-4:]
         check("W2: `client_api_key` is MASKED and the raw tenant key is absent",
-              row.get("client_api_key") == "sk*******-1"
-              and "sk-tenant-1" not in reqbody,
-              f"client_api_key={row.get('client_api_key')!r}")
+              row.get("client_api_key") == masked
+              and CLIENT_KEY not in reqbody,
+              f"client_api_key={row.get('client_api_key')!r} want {masked!r}")
         # The row-level idempotency key: the per-request trace id (derived in
         # clickhouse_dedup_key). A re-sent copy of this event — even in a different batch —
         # recomputes the SAME key and is collapsed by the table's ReplacingMergeTree, so an

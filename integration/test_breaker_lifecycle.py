@@ -39,6 +39,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -129,7 +130,9 @@ def metric(name):
     return [l for l in body.splitlines() if l.startswith(name) and not l.startswith("#")]
 
 
-def proxied(model="flaky", key="sk-tenant-1"):
+def proxied(model="flaky", key=None):
+    if key is None:
+        key = CLIENT_KEY
     return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=key,
                 host="breaker.local",
                 body={"model": model, "messages": [{"role": "user", "content": "hi"}]})
@@ -166,7 +169,11 @@ def stop(proc):
         proc.wait(timeout=10)
 
 
+CLIENT_KEY = None
+
+
 def seed():
+    global CLIENT_KEY
     """`flaky` is served ONLY by the provider whose endpoint is closed; `echo` by the mock."""
     for path, payload in (
         ("/providers", {"id": "p-flaky", "key": "p-flaky", "name": "Flaky",
@@ -186,7 +193,8 @@ def seed():
         ("/provider-keys", {"id": "pk-good", "provider_id": "p-good", "api_key": "sk-g",
                             "created_at": ""}),
         ("/tenants", {"id": "t1", "name": "T", "domain": "breaker.local",
-                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                      "enabled": True, "cert_key": None, "cert_file": None,
+                      "created_at": "", "updated_at": ""}),
         ("/tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p-flaky",
                                "created_at": "", "updated_at": ""}),
         ("/tenant-providers", {"id": "tp2", "tenant_id": "t1", "provider_id": "p-good",
@@ -199,6 +207,8 @@ def seed():
         st, out = admin("POST", path, payload)
         if st not in (200, 201):
             raise SystemExit(f"[breaker] CANNOT VERIFY: seeding {path} -> {st} {out[:160]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain="breaker.local")["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 

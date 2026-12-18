@@ -39,6 +39,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +49,7 @@ ADMIN, DATA, UPSTREAM = 18760, 18761, 18769
 TOKEN = "hydra-capdrain-admin-2026"
 DOMAIN = "capdrain.local"
 TENANT_TOKEN = "tenant-cap-drain-token-2026"
+CLIENT_KEY = None
 BIG = 2 * 1024 * 1024          # 2 MiB: twice the tenant-API cap, and 32x the data-plane cap below
 TENANT_CAP = 1024 * 1024       # the tenant API cap: tenant_api/mod.rs::read_body -> MAX_BODY
 DATA_CAP = 64 * 1024           # HYDRA_MAX_REQUEST_BODY_HARD for this drill
@@ -146,7 +148,7 @@ def stop(proc):
 
 
 def seed():
-    global TENANT_TOKEN
+    global TENANT_TOKEN, CLIENT_KEY
     rows = [
         ("providers", {"id": "p1", "key": "p1", "name": "P",
                        "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -155,7 +157,7 @@ def seed():
                              "status": 1, "created_at": "", "updated_at": ""}),
         ("provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up", "created_at": ""}),
         ("tenants", {"id": "t1", "name": "T", "domain": DOMAIN,
-                     "created_at": "", "updated_at": ""}),
+                     "enabled": True, "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                               "created_at": "", "updated_at": ""}),
         ("tenant-models", {"id": "tm1", "tenant_id": "t1", "model_key": "echo",
@@ -169,6 +171,8 @@ def seed():
     if st not in (200, 201):
         raise SystemExit(f"[capdrain] CANNOT VERIFY: minting tenant token -> {st} {str(out)[:140]}")
     TENANT_TOKEN = json.loads(out)["token"]
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain=DOMAIN, tenant_token=TENANT_TOKEN)["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
@@ -260,7 +264,7 @@ def main():
                   file=sys.stderr)
             return 2
         seed()
-        tenant_path = "/tenant/t1/api/v1/sub-tenants/s1"
+        tenant_path = "/tenant/t1/api/v1/user-groups"
 
         # ---- T1: the tenant API, body uploaded as fast as the socket takes it ----
         body1 = b'{"name":"' + b"x" * (BIG - 16) + b'"}'
@@ -304,7 +308,7 @@ def main():
 
         # ---- T3: the data plane also closes WITHOUT draining -----------------------
         body3 = b'{"model":"echo","messages":[{"role":"user","content":"' + b"y" * (DATA_CAP * 2) + b'"}]}'
-        seen3 = dribble(DATA, "/v1/chat/completions", DOMAIN, TENANT_TOKEN, len(body3),
+        seen3 = dribble(DATA, "/v1/chat/completions", DOMAIN, CLIENT_KEY, len(body3),
                         chunk=8 * 1024, pause=0.02)
         announce("T3 the DATA plane with a drippled oversized body",
                  f"wrote {seen3['written']}/{seen3['total']} bytes, write_error="
@@ -317,9 +321,9 @@ def main():
               f"{seen3['status_line']!r} wrote {seen3['written']}/{seen3['total']}")
 
         # ---- T4: a fresh connection works on both planes ---------------------------
-        st4a, out4a = call("GET", f"http://127.0.0.1:{DATA}{tenant_path.rsplit('/', 1)[0]}",
+        st4a, out4a = call("GET", f"http://127.0.0.1:{DATA}{tenant_path}",
                            token=TENANT_TOKEN, host=DOMAIN)
-        st4b, out4b = call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=TENANT_TOKEN,
+        st4b, out4b = call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=CLIENT_KEY,
                            host=DOMAIN,
                            body={"model": "echo", "messages": [{"role": "user", "content": "hi"}]})
         announce("T4 fresh requests afterwards", f"tenant API HTTP {st4a}; data plane HTTP {st4b}")

@@ -49,6 +49,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,6 +58,7 @@ BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra")
 ADMIN, DATA, UPSTREAM = 18850, 18851, 18859
 DEAD_PORT = 18869                      # nothing listens here (C4 needs an offline provider)
 TOKEN = "hydra-catalog-admin-2026"
+CLIENT_KEY = None
 SUB_PREFIX = "SUB_"
 
 failures = []
@@ -158,7 +160,9 @@ def catalog(key=None):
     return st, hdrs, out, ids
 
 
-def chat(model="m1", key="sk-tenant-1"):
+def chat(model="m1", key=None):
+    if key is None:
+        key = CLIENT_KEY
     return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=key,
                 host="catalog.local",
                 body={"model": model, "messages": [{"role": "user", "content": "hi"}]})
@@ -196,6 +200,7 @@ def stop(proc):
 
 
 def seed():
+    global CLIENT_KEY
     """p1 (live) serves m1+m2; p2 (closed port) serves m3. The tenant is whitelisted for
     m1 and m3 only, so `m2` must be absent (whitelist) and `m3` must be absent (offline)."""
     for path, payload in (
@@ -216,7 +221,8 @@ def seed():
         ("/provider-keys", {"id": "pk2", "provider_id": "p2", "api_key": "sk-up2",
                             "created_at": ""}),
         ("/tenants", {"id": "t1", "name": "T", "domain": "catalog.local",
-                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                      "enabled": True, "cert_key": None, "cert_file": None,
+                      "created_at": "", "updated_at": ""}),
         ("/tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                                "created_at": "", "updated_at": ""}),
         ("/tenant-providers", {"id": "tp2", "tenant_id": "t1", "provider_id": "p2",
@@ -229,6 +235,8 @@ def seed():
         st, out = admin("POST", path, payload)
         if st not in (200, 201):
             raise SystemExit(f"[catalog] CANNOT VERIFY: seeding {path} -> {st} {out[:160]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain="catalog.local")["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
@@ -252,7 +260,7 @@ def main():
 
         # ---- C1/C2/C3/C7: the public, local directory ---------------------------
         auth_before, chat_before = counts()
-        st, hdrs, out, ids = catalog(key="sk-tenant-1")
+        st, hdrs, out, ids = catalog(key=CLIENT_KEY)
         auth_after_valid, chat_after_valid = counts()
         announce("C1 the catalog (valid key)", f"HTTP {st} ids={ids}")
         # At this point NEITHER provider has failed yet, so both are "online" and the
@@ -299,18 +307,18 @@ def main():
         announce("C4 the offline provider after traffic", f"{out_dead[:80]}")
         check("C4 (precondition): the offline provider really is in the breaker dead-set",
               "p2" in json.loads(out_dead or "{}").get("dead", []), f"{out_dead[:90]}")
-        st4, _, _, ids_after = catalog(key="sk-tenant-1")
+        st4, _, _, ids_after = catalog(key=CLIENT_KEY)
         announce("C4 the catalog after the provider is dead", f"HTTP {st4} ids={ids_after}")
         check("C4: a model whose provider is DEAD disappears from the catalog (online filter)",
               st4 == 200 and ids_after == ["m1"], f"ids={ids_after} (was {ids})")
 
         # ---- C8: only GET on the exact path is intercepted ----------------------
         st_post, _, out_post = call("POST", f"http://127.0.0.1:{DATA}/v1/models",
-                                    token="sk-tenant-1", host="catalog.local", body={})
+                                    token=CLIENT_KEY, host="catalog.local", body={})
         check("C8: `POST /v1/models` is NOT the catalog (only GET on the exact path is)",
               st_post != 200 or '"list"' not in out_post,
               f"HTTP {st_post} {out_post[:70]}")
-        st_head, _, _ = call("HEAD", f"http://127.0.0.1:{DATA}/v1/models", token="sk-tenant-1",
+        st_head, _, _ = call("HEAD", f"http://127.0.0.1:{DATA}/v1/models", token=CLIENT_KEY,
                              host="catalog.local")
         # Round 161: this ended in `or True` (a constant), so it asserted nothing. Same class as the
         # `or True` found in test_limit_roles_enforcement.py — the sweep found the second occurrence.

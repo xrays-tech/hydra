@@ -1922,6 +1922,10 @@ async fn breaker_inspect_and_reset() {
     assert_eq!(v["was_local_dead"], true);
     assert_eq!(v["was_cluster_dead"], false);
     assert_eq!(v["was_pair_dead"], true);
+    assert_eq!(
+        v["cluster_reset"], false,
+        "single-node admin state has no shared Redis to publish to"
+    );
     assert!(v["dead_pairs"].as_array().unwrap().is_empty());
     assert!(!state.breaker.is_dead("p1"));
 }

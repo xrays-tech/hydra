@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 
 from _mock_clickhouse import MockClickHouse
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -40,7 +41,7 @@ ADMIN, DATA, UPSTREAM = 18790, 18791, 18799
 TOKEN = "hydra-tenant-boundaries-admin-2026"
 T1_TOKEN = "tenant-boundaries-token-t1-2026"
 T2_TOKEN = "tenant-boundaries-token-t2-2026"
-CLIENT_KEY = "sk-tenant-1"
+CLIENT_KEY = None
 
 failures = []
 
@@ -195,22 +196,9 @@ def seed():
         else:
             T2_TOKEN = minted
     # A client credential now comes from the hierarchy: group -> user -> key.
-    st, out = call("PUT", f"http://127.0.0.1:{DATA}/tenant/t1/api/v1/user-groups",
-                   token=T1_TOKEN, host="boundaries.local", body={"name": "g1"})
-    if st not in (200, 201):
-        raise SystemExit(f"[boundaries] CANNOT VERIFY: group -> {st} {out[:160]}")
-    gid = json.loads(out)["user_group"]["id"]
-    st, out = call("PUT", f"http://127.0.0.1:{DATA}/tenant/t1/api/v1/users",
-                   token=T1_TOKEN, host="boundaries.local",
-                   body={"user_group_id": gid, "name": "u1"})
-    if st not in (200, 201):
-        raise SystemExit(f"[boundaries] CANNOT VERIFY: user -> {st} {out[:160]}")
-    uid = json.loads(out)["user"]["id"]
-    st, out = call("POST", f"http://127.0.0.1:{DATA}/tenant/t1/api/v1/users/{uid}/api-keys",
-                   token=T1_TOKEN, host="boundaries.local", body={"name": "k1"})
-    if st not in (200, 201):
-        raise SystemExit(f"[boundaries] CANNOT VERIFY: key -> {st} {out[:160]}")
-    CLIENT_KEY = json.loads(out)["key"]
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain="boundaries.local",
+                                    tenant_token=T1_TOKEN)["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 

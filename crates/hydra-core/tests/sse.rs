@@ -235,15 +235,13 @@ fn an_oversized_unterminated_sse_tail_is_dropped_rather_than_retained() {
 /// A SECOND usage object that omits fields must not erase the values an earlier
 /// one carried.
 ///
-/// The Anthropic branch only assigns `Some`; the OpenAI/Generic branch assigned
-/// unconditionally, so `{"usage":{"completion_tokens":5}}` (or `{"usage":{}}`, or
-/// a gateway's `{"usage":{"total_tokens":…}}`) reset `tokens_in` to `None`. The
-/// totals then came out too LOW, i.e. quota and billing under-counted — the
-/// fail-open direction — with no metric to notice it.
-///
-/// Falsification: restore the unconditional assignments and `tokens_in` is `None`.
+/// The old OpenAI/Generic path assigned unconditionally, so
+/// `{"usage":{"completion_tokens":5}}` reset `tokens_in` to `None`. Gate 2 now
+/// treats a thinner later candidate as a decoy: the earlier two-field object
+/// scores 2, the later one-field object scores 1, so the whole later object is
+/// rejected. (Anthropic remains per-field last-wins; its fields are cumulative.)
 #[test]
-fn a_later_partial_usage_object_does_not_erase_earlier_values() {
+fn a_later_thinner_usage_object_does_not_override_earlier_values() {
     let mut s = UsageScanner::new(ProviderKind::OpenAi);
     s.scan_chunk(b"data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22}}\n\n");
     s.scan_chunk(b"data: {\"usage\":{\"completion_tokens\":33}}\n\n");
@@ -251,10 +249,10 @@ fn a_later_partial_usage_object_does_not_erase_earlier_values() {
         s.finalize(),
         Some(Usage {
             tokens_in: Some(11),
-            tokens_out: Some(33),
+            tokens_out: Some(22),
             cache_hit_tokens: None,
         }),
-        "the second object must update what it carries and leave the rest alone"
+        "the thinner second object is a decoy; the two-field object wins"
     );
 }
 
@@ -679,5 +677,232 @@ fn usage_ignores_data_and_done_substrings_in_content() {
             tokens_out: Some(3),
             ..Default::default()
         })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Responses usage details + decoy gates (dogress2 audit 2026-12-15).
+// ---------------------------------------------------------------------------
+
+const RESPONSES_USAGE: &str = r#""usage":{"input_tokens":28328,"input_tokens_details":{"cached_tokens":16384},"output_tokens":1613,"total_tokens":29941}"#;
+
+fn responses_expected() -> Usage {
+    Usage {
+        tokens_in: Some(28328),
+        tokens_out: Some(1613),
+        cache_hit_tokens: Some(16384),
+    }
+}
+
+#[test]
+fn usage_responses_input_tokens_details_cached_tokens() {
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    let payload = format!("data: {{\"response\":{{{RESPONSES_USAGE}}}}}\\n");
+    assert_eq!(scanner.scan_chunk(payload.as_bytes()), ScanResult::Found);
+    assert_eq!(scanner.finalize(), Some(responses_expected()));
+}
+
+#[test]
+fn usage_responses_thin_numeric_decoy_after_real_same_payload() {
+    let payload = [
+        r#"data: {"response":{"#,
+        RESPONSES_USAGE,
+        r#","metadata":{"usage":{"input_tokens":1}}}}"#,
+        "\n",
+    ]
+    .concat();
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    scanner.scan_chunk(payload.as_bytes());
+    assert_eq!(scanner.finalize(), Some(responses_expected()));
+}
+
+#[test]
+fn usage_responses_thin_numeric_decoy_after_real_across_chunks() {
+    let first = ["data: {\"response\":{", RESPONSES_USAGE, "}}\n"].concat();
+    let second = "data: {\"response\":{\"metadata\":{\"usage\":{\"input_tokens\":1}}}}\n";
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    scanner.scan_chunk(first.as_bytes());
+    scanner.scan_chunk(second.as_bytes());
+    assert_eq!(scanner.finalize(), Some(responses_expected()));
+}
+
+#[test]
+fn usage_responses_zero_decoy_does_not_raise_gate() {
+    let payload = [
+        r#"data: {"response":{"tools":[{"parameters":{"properties":{"usage":{"input_tokens":0,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}}}}}],"#,
+        RESPONSES_USAGE,
+        "}}\n",
+    ]
+    .concat();
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    scanner.scan_chunk(payload.as_bytes());
+    assert_eq!(scanner.finalize(), Some(responses_expected()));
+}
+
+#[test]
+fn usage_standalone_zero_usage_is_some_zero() {
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    let chunk = b"data: {\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}\n";
+    assert_eq!(scanner.scan_chunk(chunk), ScanResult::Found);
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(0),
+            tokens_out: Some(0),
+            cache_hit_tokens: None,
+        })
+    );
+}
+
+#[test]
+fn usage_openai_late_equal_score_missing_field_keeps_prev() {
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    scanner.scan_chunk(b"data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n");
+    scanner.scan_chunk(b"data: {\"usage\":{\"completion_tokens\":60,\"cached_tokens\":5}}\n");
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(100),
+            tokens_out: Some(60),
+            cache_hit_tokens: Some(5),
+        })
+    );
+}
+
+#[test]
+fn usage_openai_late_zero_field_does_not_clobber() {
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    scanner.scan_chunk(b"data: {\"usage\":{\"prompt_tokens\":100}}\n");
+    scanner.scan_chunk(b"data: {\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":20}}\n");
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(100),
+            tokens_out: Some(20),
+            cache_hit_tokens: None,
+        })
+    );
+}
+
+#[test]
+fn usage_anthropic_partial_delta_overrides() {
+    let mut scanner = UsageScanner::new(ProviderKind::Anthropic);
+    scanner.scan_chunk(
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42,\"output_tokens\":1}}}\n\n",
+    );
+    scanner.scan_chunk(
+        b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":13}}\n\n",
+    );
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(42),
+            tokens_out: Some(13),
+            cache_hit_tokens: None,
+        })
+    );
+}
+
+#[test]
+fn usage_same_score_late_decoy_known_residue() {
+    let payload = [
+        r#"data: {"response":{"usage":{"input_tokens":28328,"output_tokens":1613}"#,
+        r#","metadata":{"usage":{"input_tokens":1,"output_tokens":1}}}}"#,
+        "\n",
+    ]
+    .concat();
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    scanner.scan_chunk(payload.as_bytes());
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(1),
+            tokens_out: Some(1),
+            cache_hit_tokens: None,
+        }),
+        "known residue: equal-score late decoy wins; closing it needs envelope recognition"
+    );
+}
+
+#[test]
+fn usage_huge_echo_split_inside_usage_survives_64k_cap() {
+    let mut event = Vec::from(&b"data: {\"response\":{\"echo\":\""[..]);
+    event.extend(std::iter::repeat_n(b'a', 100 * 1024));
+    let tail = b"\",\"usage\":{\"input_tokens\":1234,\"input_tokens_details\":{\"cached_tokens\":56},\"output_tokens\":7}}}\n";
+    let cut = event.len() + 24;
+    event.extend_from_slice(tail);
+    let (a, b) = event.split_at(cut.min(event.len()));
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    assert_ne!(scanner.scan_chunk(a), ScanResult::Done);
+    scanner.scan_chunk(b);
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(1234),
+            tokens_out: Some(7),
+            cache_hit_tokens: Some(56),
+        }),
+        "a >64 KiB event prefix must not evict the split small usage object"
+    );
+}
+
+#[test]
+fn usage_huge_echo_pretty_multiline_still_reassembled() {
+    let mut event = Vec::from(&b"data: {\n  \"response\": {\n    \"echo\": \""[..]);
+    event.extend(std::iter::repeat_n(b'a', 100 * 1024));
+    event.extend_from_slice(b"\",\n    \"usage\": {\n      \"input_tokens\": 1234,\n      \"input_tokens_details\": {\"cached_tokens\": 56},\n      \"output_tokens\": 7\n    }\n  }\n}\n");
+    let cut = event.len() - b"4,\n      \"input_tokens_details\": {\"cached_tokens\": 56},\n      \"output_tokens\": 7\n    }\n  }\n}\n".len();
+    let (a, b) = event.split_at(cut);
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    scanner.scan_chunk(a);
+    scanner.scan_chunk(b);
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(1234),
+            tokens_out: Some(7),
+            cache_hit_tokens: Some(56),
+        }),
+        "raw pretty-JSON continuation must preserve multi-line SSE"
+    );
+}
+
+#[test]
+fn usage_huge_echo_multi_data_framing_still_reassembled() {
+    // Every event line carries its own `data:` prefix (spec-compliant pretty
+    // SSE). The >64 KiB echo pushes the original data-line start past the cap,
+    // so this exercises usage_continuation_fragment's synthetic re-framing
+    // branch (has_framed_tail == true), not the raw fallback.
+    let mut event = Vec::new();
+    event.extend_from_slice(b"data: {\n");
+    event.extend_from_slice(b"data:   \"response\": {\n");
+    event.extend_from_slice(b"data:     \"echo\": \"");
+    event.extend(std::iter::repeat_n(b'a', 100 * 1024));
+    event.extend_from_slice(b"\",\n");
+    event.extend_from_slice(b"data:     \"usage\": {\n");
+    event.extend_from_slice(b"data:       \"input_tokens\": 1234,\n");
+    event.extend_from_slice(b"data:       \"input_tokens_details\": {\"cached_tokens\": 56},\n");
+    event.extend_from_slice(b"data:       \"output_tokens\": 7\n");
+    event.extend_from_slice(b"data:     }\n");
+    event.extend_from_slice(b"data:   }\n");
+    event.extend_from_slice(b"data: }\n");
+    let marker = b"1234";
+    let pos = event
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("marker");
+    let cut = pos + 3; // split inside the token value, after "123"
+    let (a, b) = event.split_at(cut);
+    let mut scanner = UsageScanner::new(ProviderKind::Generic);
+    scanner.scan_chunk(a);
+    scanner.scan_chunk(b);
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(1234),
+            tokens_out: Some(7),
+            cache_hit_tokens: Some(56),
+        }),
+        "multi-data re-framing must preserve the small usage object"
     );
 }

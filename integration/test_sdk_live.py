@@ -20,10 +20,9 @@ node — so "the documented usage works" and "the real node emits those states" 
 both untested. That is what this drill does.
 
 Default legs need only `target/debug/hydra` (SERVER features, no Redis):
-  S1 the README's own usage runs         -> 200 single_node + trace id + done
-  S2 the call really CLEARS the cache    -> allow, flip to deny (still allowed,
-                                            cached), SDK invalidate -> 401
-  S3 another tenant's token              -> HTTPError (not a "done" state)
+  S1 the retired invalidate endpoint     -> HTTP 404 (not a "done" state)
+  S2 internal auth has no cache          -> disable/re-enable applies on the next request
+  S3 another tenant's token              -> 403 on t1's tenant API
   S4 the management-API path is gone     -> 404 on the admin port
 The `--cluster` legs (C1-C3: `applied` + an `event_id`, `202 pending` -> InvalidatePendingError,
 `503 unavailable` -> InvalidateUnavailableError on a node whose bus cannot answer) were RETIRED
@@ -50,6 +49,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -61,8 +61,9 @@ sys.path.insert(0, SDK_PATH)
 ADMIN, DATA = 18730, 18731            # single-node legs
 UPSTREAM = 18739
 TOKEN = "hydra-sdk-live-admin-2026"
-TENANT_TOKEN = "tenant-self-service-token-2026"      # >= MIN_TENANT_TOKEN_LEN (16)
-OTHER_TOKEN = "another-tenants-token-20260930"
+TENANT_TOKEN = None
+OTHER_TOKEN = None
+CLIENT_KEY = None
 DEAD_REDIS = "redis://127.0.0.1:18999"
 REDIS = os.environ.get("HYDRA_TEST_REDIS_URL", "redis://127.0.0.1:6380")
 
@@ -79,11 +80,13 @@ def announce(label, detail):
     print(f"   ....  {label}{'  — ' + detail if detail else ''}")
 
 
-def call(method, url, token=None, body=None, timeout=30):
+def call(method, url, token=None, body=None, timeout=30, host=None):
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if host:
+        headers["Host"] = host
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -186,12 +189,11 @@ def seed_core(admin):
             raise SystemExit(f"[sdk-live] CANNOT VERIFY: seeding {path} -> {st} {out[:160]}")
 
 
-def seed_tenant(admin, tenant_id, tenant_token, domain):
-    """Tenant + its links + the self-service access token the SDK authenticates with."""
+def seed_tenant(admin, tenant_id, domain):
+    """Tenant + its links + the minted self-service token and client key."""
     for path, payload in [
         ("tenants", {"id": tenant_id, "name": "T",
-                     "domain": domain, "auth_url": f"http://127.0.0.1:{UPSTREAM}/auth", "enabled": True,
-                     "access_token": tenant_token,
+                     "domain": domain, "enabled": True,
                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": f"tp-{tenant_id}", "tenant_id": tenant_id, "provider_id": "p1",
                               "created_at": "", "updated_at": ""}),
@@ -201,12 +203,19 @@ def seed_tenant(admin, tenant_id, tenant_token, domain):
         st, _, out = call("POST", f"http://127.0.0.1:{admin}/api/v1/{path}", token=TOKEN, body=payload)
         if st not in (200, 201):
             raise SystemExit(f"[sdk-live] CANNOT VERIFY: seeding {path} -> {st} {out[:160]}")
+    admin_call = lambda m, p, b=None: call(m, f"http://127.0.0.1:{admin}/api/v1{p}",
+                                            token=TOKEN, body=b)
+    access = seed_tenant_access(admin_call, call, data_url=admin + 1, tenant_id=tenant_id,
+                                domain=domain)
     call("POST", f"http://127.0.0.1:{admin}/api/v1/reload", token=TOKEN, body={})
     time.sleep(0.3)
+    return access
 
 
-def proxied(data_port, api_key="sk-tenant-1"):
+def proxied(data_port, api_key=None):
     """A data-plane request; the `Host` header selects the tenant."""
+    if api_key is None:
+        api_key = CLIENT_KEY
     body = {"model": "echo", "messages": [{"role": "user", "content": "hi"}]}
     req = urllib.request.Request(
         f"http://127.0.0.1:{data_port}/v1/chat/completions",
@@ -222,13 +231,16 @@ def proxied(data_port, api_key="sk-tenant-1"):
         return 0, str(e)
 
 
-def sdk_client(nodes, token=TENANT_TOKEN, **kw):
+def sdk_client(nodes, token=None, **kw):
     from hydra_sdk import HydraClient
+    if token is None:
+        token = TENANT_TOKEN
     return HydraClient(token=token, nodes=nodes, **kw)
 
 
 def leg_single_node():
     """S1-S4 against a node with no cluster bus."""
+    global TENANT_TOKEN, OTHER_TOKEN, CLIENT_KEY
     import hydra_sdk
 
     node = start(ADMIN, DATA, "single")
@@ -238,66 +250,58 @@ def leg_single_node():
             print(open(os.path.join(DIR, "single.log")).read()[-600:], file=sys.stderr)
             return 2
         seed_core(ADMIN)
-        seed_tenant(ADMIN, "t1", TENANT_TOKEN, "load.local")
-        seed_tenant(ADMIN, "t2", OTHER_TOKEN, "other.local")
+        t1 = seed_tenant(ADMIN, "t1", "load.local")
+        t2 = seed_tenant(ADMIN, "t2", "other.local")
+        TENANT_TOKEN = t1["tenant_token"]
+        OTHER_TOKEN = t2["tenant_token"]
+        CLIENT_KEY = t1["client_key"]
 
-        # ---- S1: the README's own usage ----------------------------------------
+        # ---- S1: the retired auth-cache endpoint is gone ------------------------
+        # T10 removed the external auth cache and its invalidation endpoint. The SDK
+        # still exposes the legacy method; live behaviour is now a structured 404,
+        # never a "done" state that would make a caller think the cache was cleared.
         client = sdk_client([f"http://127.0.0.1:{DATA}"])
-        try:
-            res = client.invalidate_with_result("t1")
-        finally:
-            client.close()
-        announce("S1 the SDK's documented call returned",
-                 f"HTTP {res.http_status} state={res.state!r} nodes={res.nodes_applied}/"
-                 f"{res.nodes_total} event={res.event_id} waited={res.waited_ms}ms trace={res.trace_id}")
-        check("S1: a single data-plane node answers 200 single_node", res.http_status == 200,
-              f"HTTP {res.http_status} state={res.state}")
-        check("S1: ...and the state is the documented `single_node`", res.state == hydra_sdk.FleetState.SINGLE_NODE,
-              f"state={res.state!r}")
-        check("S1: ...which the SDK reports as done (`res.done`)", res.done is True, f"done={res.done}")
-        check("S1: the response's X-Hydra-Trace-Id survives to the caller",
-              bool(res.trace_id), f"trace_id={res.trace_id!r}")
-        check("S1: nodes_total is filled in (the SDK does not invent it)",
-              isinstance(res.nodes_total, int) and res.nodes_total >= 1, f"{res.nodes_total}")
-
-        # ---- S2: does the call actually clear the NODE's cache? -----------------
-        # The precondition matters: without step (c) this leg would also pass if the
-        # allow verdict were simply never cached.
-        AuthUpstream.allowed = True
-        st_allow, body_allow = proxied(DATA)
-        AuthUpstream.allowed = False
-        st_cached, _ = proxied(DATA)
-        announce("S2 requests", f"allow={st_allow} after-flip={st_cached} (the cached allow is the point)")
-        check("S2: with the auth service allowing, the proxied request succeeds", st_allow == 200,
-              f"HTTP {st_allow} {body_allow[:60]}")
-        check("S2: after the auth service flips to DENY the request is still served — the verdict is CACHED",
-              st_cached == 200, f"HTTP {st_cached} (if this is 401 the cache never held, so the "
-                                f"invalidation below would prove nothing)")
-        client = sdk_client([f"http://127.0.0.1:{DATA}"])
-        try:
-            client.invalidate_tenant_auth_cache("t1")
-        finally:
-            client.close()
-        st_after, body_after = proxied(DATA)
-        announce("S2 the request AFTER the SDK invalidation", f"HTTP {st_after} {body_after[:80]}")
-        check("S2: after the SDK invalidation the cached allow is GONE (the node re-asks and denies)",
-              st_after == 401, f"HTTP {st_after} {body_after[:80]}")
-        AuthUpstream.allowed = True
-
-        # ---- S3: another tenant's token ----------------------------------------
-        client = sdk_client([f"http://127.0.0.1:{DATA}"], token=OTHER_TOKEN)
         try:
             try:
-                res3 = client.invalidate_with_result("t1")
-                check("S3: another tenant's token must NOT invalidate t1", False,
-                      f"it returned state={res3.state!r} HTTP {res3.http_status}")
-            except hydra_sdk.HTTPError as e:
-                check("S3: another tenant's token is refused as an HTTPError (not a 'done' state)",
-                      e.status in (401, 403, 404), f"status={e.status}")
+                res = client.invalidate_with_result("t1")
+                check("S1: the retired auth-cache endpoint must not return a done state", False,
+                      f"HTTP {res.http_status} state={res.state!r}")
+            except Exception as e:
+                msg = str(e)
+                check("S1: the retired auth-cache endpoint surfaces as HTTP 404, not done",
+                      "404" in msg or getattr(e, "status", None) == 404,
+                      f"{type(e).__name__}: {msg[:140]}")
         finally:
             client.close()
 
-        # ---- S5: ...and NOT on the management PORT either ------------------------
+        # ---- S2: internal auth has no cache — a state change applies immediately --
+        def set_tenant_enabled(enabled):
+            st, _, out = call(
+                "PUT", f"http://127.0.0.1:{ADMIN}/api/v1/tenants/t1", token=TOKEN,
+                body={"id": "t1", "name": "T", "domain": "load.local", "enabled": enabled,
+                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""})
+            call("POST", f"http://127.0.0.1:{ADMIN}/api/v1/reload", token=TOKEN, body={})
+            time.sleep(0.3)
+            return st, out
+
+        st_ok, dis = set_tenant_enabled(False)
+        st_disabled, body_disabled = proxied(DATA)
+        st_back, re_en = set_tenant_enabled(True)
+        st_again, body_again = proxied(DATA)
+        announce("S2 tenant disable/re-enable",
+                 f"PUT={st_ok}/{st_back} disabled=HTTP {st_disabled} re-enabled=HTTP {st_again}")
+        check("S2: disabling the tenant blocks the next request immediately (no auth cache)",
+              st_disabled == 403, f"HTTP {st_disabled} {body_disabled[:60]}")
+        check("S2: re-enabling restores the next request immediately",
+              st_again == 200, f"HTTP {st_again} {body_again[:60]}")
+
+        # ---- S3: another tenant's token cannot use t1's tenant API ---------------
+        st3, _, body3 = call("GET", f"http://127.0.0.1:{DATA}/tenant/t1/api/v1/whoami",
+                             token=OTHER_TOKEN, host="load.local")
+        check("S3: another tenant's token is refused on t1's tenant API",
+              st3 == 403, f"HTTP {st3} {body3[:60]}")
+
+        # ---- S5: ...and the tenant API does not live on the admin port ------------
         client = sdk_client([f"http://127.0.0.1:{ADMIN}"], token=TENANT_TOKEN)
         try:
             try:
@@ -305,9 +309,11 @@ def leg_single_node():
                 check("S5: the tenant API must not live on the admin port", False,
                       f"it returned HTTP {res5.http_status} state={res5.state!r}")
             except Exception as e:
+                msg5 = str(e)
                 st5 = getattr(e, "status", None)
-                check("S5: pointing the SDK at the admin port fails (the README's 'not the admin port')",
-                      st5 in (401, 403, 404), f"{type(e).__name__} status={st5}")
+                check("S5: pointing the SDK at the admin port fails (404/not the data plane)",
+                      st5 in (401, 403, 404) or "404" in msg5,
+                      f"{type(e).__name__} status={st5} {msg5[:100]}")
         finally:
             client.close()
 
@@ -345,8 +351,8 @@ def main():
     if failures:
         print(f"SDK LIVE: FAILED ({len(failures)}): " + "; ".join(failures))
         return 1
-        print("SDK LIVE: PASSED (documented usage, single_node, cache really cleared, other "
-              "tenant refused, management-API path gone)")
+    print("SDK LIVE: PASSED (legacy invalidate surfaces 404, no auth cache, tenant isolation, "
+          "management-API path gone)")
     return 0
 
 

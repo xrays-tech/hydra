@@ -32,6 +32,8 @@ Legs (real binary, exit code + log text):
       ⇒ the fallback ERROR names every one of them
   K11 retired variables are reported on a HEALTHY cluster node too, and it still says role=cluster
   K12 the misspelt `HYDRA_REDIS_MODE` is validated on the single-node default as well
+  K13 an unrecognised `HYDRA_BREAKER_SCOPE` refuses to start (a typo must not silently keep
+      the safe pair default)
 
 Run:
   export HYDRA_TEST_DATABASE_URL=postgres://hydra:hydra@127.0.0.1:55432/hydra
@@ -108,6 +110,7 @@ def base_env():
             "HYDRA_DB_URL": TEST_DB.url,
             "HYDRA_ENCRYPTION_KEY": MASTER_KEY,
             "RUST_LOG": "info",
+            "NO_COLOR": "1",  # K3/K11 assert on plain `role=cluster` text, not ANSI-coloured output
         }
     )
     return env
@@ -388,6 +391,17 @@ def single_node_legs():
         "refuses to start and names the knob AND the value",
         state not in ("up", "alive") and rejected and "fatal startup error" in log,
         f"state={state} exit={rc} rejected={rejected}",
+    )
+
+    state, rc, log = observe("k13_breaker_scope_typo", {"HYDRA_BREAKER_SCOPE": "providr"})
+    check(
+        "K13: an unrecognised HYDRA_BREAKER_SCOPE refuses to start, naming the knob and value",
+        state not in ("up", "alive")
+        and rc not in (0, None)
+        and "HYDRA_BREAKER_SCOPE" in log
+        and '"providr"' in log
+        and "fatal startup error" in log,
+        f"state={state} exit={rc} src={line_about(log, 'HYDRA_BREAKER_SCOPE')[:160] or '<silent>'}",
     )
 
     declared_retired, retired_len = source_table("RETIRED_CLUSTER_ENV")

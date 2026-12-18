@@ -200,13 +200,21 @@ impl Default for ProxyConfig {
     }
 }
 
-/// Parse `HYDRA_BREAKER_SCOPE`: `provider` selects the legacy provider-wide
-/// rollback; everything else (including unset/garbage) keeps `pair`.
-#[must_use]
-pub fn parse_breaker_scope(raw: Option<&str>) -> BreakerScope {
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("provider") => BreakerScope::Provider,
-        _ => BreakerScope::Pair,
+/// Parse `HYDRA_BREAKER_SCOPE`: unset/empty/`pair` keeps pair isolation;
+/// `provider` selects the legacy provider-wide rollback. Any other value is
+/// refused at startup, so a typo cannot silently roll back to a weaker scope.
+///
+/// # Errors
+/// The message to print before refusing to start, naming the variable and the
+/// bad value.
+pub fn parse_breaker_scope(raw: Option<&str>) -> Result<BreakerScope, String> {
+    let value = raw.map(|v| v.trim().to_ascii_lowercase());
+    match value.as_deref() {
+        None | Some("") | Some("pair") => Ok(BreakerScope::Pair),
+        Some("provider") => Ok(BreakerScope::Provider),
+        Some(other) => Err(format!(
+            "HYDRA_BREAKER_SCOPE={other:?} is not valid (expected \"pair\" or \"provider\")"
+        )),
     }
 }
 
@@ -499,22 +507,21 @@ mod tests {
     }
 
     #[test]
-    fn breaker_scope_parse_is_total_and_defaults_to_pair() {
-        assert_eq!(parse_breaker_scope(None), BreakerScope::Pair);
-        assert_eq!(parse_breaker_scope(Some("pair")), BreakerScope::Pair);
+    fn breaker_scope_parse_is_strict_and_defaults_to_pair() {
+        assert_eq!(parse_breaker_scope(None), Ok(BreakerScope::Pair));
+        assert_eq!(parse_breaker_scope(Some("")), Ok(BreakerScope::Pair));
+        assert_eq!(parse_breaker_scope(Some("pair")), Ok(BreakerScope::Pair));
         assert_eq!(
             parse_breaker_scope(Some(" PROVIDER ")),
-            BreakerScope::Provider
+            Ok(BreakerScope::Provider)
         );
         assert_eq!(
             parse_breaker_scope(Some("provider")),
-            BreakerScope::Provider
+            Ok(BreakerScope::Provider)
         );
-        assert_eq!(
-            parse_breaker_scope(Some("garbage")),
-            BreakerScope::Pair,
-            "unknown values keep the safe pair default"
-        );
+        let err = parse_breaker_scope(Some("providr")).expect_err("typo must be refused");
+        assert!(err.contains("HYDRA_BREAKER_SCOPE"), "{err}");
+        assert!(err.contains("providr"), "{err}");
         assert_eq!(BreakerPolicy::default().scope, BreakerScope::Pair);
     }
 }

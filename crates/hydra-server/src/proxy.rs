@@ -56,11 +56,12 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use hydra_core::apikey::{extract_client_key, ClientKeyInput, KeyExtraction};
+use hydra_core::breaker::DeadTier;
 use hydra_core::config::{resolve_policy, ConfigData};
 use hydra_core::extract::{extract_model_field, ModelField};
 use hydra_core::identity::{decide_api_key, AuthDecision};
 use hydra_core::limit::MatchCtx;
-use hydra_core::model::{Candidate, ExcludedCandidate, ExclusionReason, RouteError};
+use hydra_core::model::{Candidate, DeadCandidate, ExcludedCandidate, ExclusionReason, RouteError};
 use hydra_core::rewrite::mask_key;
 use hydra_core::router;
 use hydra_core::swrr;
@@ -919,7 +920,7 @@ impl ProxyHttp for HydraProxy {
         }
 
         // (8) Route (§6.3 §6 / §7): pure resolve + swrr.order, OR passthrough.
-        let (candidates, model_for_route) = match model_opt {
+        let (candidates, dead_candidates, model_for_route) = match model_opt {
             Some(m) => {
                 let model_key = m;
                 // T7a: the route is decided from the request's PRINCIPAL, not the
@@ -966,10 +967,12 @@ impl ProxyHttp for HydraProxy {
                 // first eligible provider, so "who else was excluded" is never
                 // computed there and a partial answer would mislead.
                 record_excluded_candidates(&outcome.excluded);
-                if outcome.candidates.is_empty() {
+                if outcome.candidates.is_empty() && outcome.dead_candidates.is_empty() {
                     // Every candidate was dropped in step 4. Same answer as the
                     // historical `Err(NoAvailableProvider)` — but the counter above
-                    // now names the providers that emptied the set.
+                    // now names the providers that emptied the set. When only
+                    // dead-but-eligible candidates remain, the canary below gets
+                    // one chance before this same 503.
                     let e = RouteError::NoAvailableProvider;
                     ctx.route_error = Some(e);
                     ctx.model_key = Some(model_key.clone());
@@ -978,7 +981,7 @@ impl ProxyHttp for HydraProxy {
                     crate::admin::metrics::record_route_error(&tenant_id, reason);
                     return short_circuit(session, status, reason).await;
                 }
-                (outcome.candidates, Some(model_key))
+                (outcome.candidates, outcome.dead_candidates, Some(model_key))
             }
             None => {
                 // Non-routable: no `model` field. Apply the configured strategy
@@ -989,8 +992,13 @@ impl ProxyHttp for HydraProxy {
                         return short_circuit(session, 400, "no_model_field").await;
                     }
                     config::NonRouteStrategy::Passthrough => {
-                        match passthrough_candidates(cfg, &tenant_id) {
-                            Some(c) => (c, None),
+                        match passthrough_candidates(
+                            cfg,
+                            &tenant_id,
+                            self.state.breaker.as_ref(),
+                            self.state.proxy.breaker.scope,
+                        ) {
+                            Some(c) => (c, Vec::new(), None),
                             None => {
                                 ctx.route_error = Some(RouteError::NoAvailableProvider);
                                 crate::admin::metrics::record_route_error(
@@ -1049,6 +1057,38 @@ impl ProxyHttp for HydraProxy {
                 let key = (tenant_id.clone(), model_key.to_string());
                 let mut guard = self.state.store.swrr().entry(key).or_default();
                 swrr::order(&mut candidates, &mut guard);
+            }
+            // Real-traffic pair canary: at most one dead pair, after its
+            // cool-down, is dialled FIRST so the failover loop actually reaches
+            // it. A success revives only that pair via `on_success_for`. A 5xx
+            // or connect-class failure falls through to the live siblings; a
+            // post-send failure (first-byte timeout / reset after write)
+            // short-circuits 502 by the non-replayable rule — the accepted,
+            // bounded cost of real-traffic revival once per pair per interval.
+            let canary = take_pair_canary_candidate(
+                self.state.breaker.as_ref(),
+                &dead_candidates,
+                model_key,
+            );
+            if let Some(c) = &canary {
+                debug!(
+                    trace_id = %ctx.trace_id,
+                    provider_id = %c.provider_id,
+                    model = model_key,
+                    "trying a dead provider/model pair as a real-traffic canary"
+                );
+            }
+            candidates = canary_order(candidates, canary);
+            if candidates.is_empty() {
+                // Every authorized provider is dead and no pair is canary-
+                // eligible yet (cool-down/interval): bounded 503, same shape as
+                // the historical route error.
+                let e = RouteError::NoAvailableProvider;
+                ctx.route_error = Some(e);
+                let status = route_error_status(e);
+                let reason = route_error_reason(e);
+                crate::admin::metrics::record_route_error(&tenant_id, reason);
+                return short_circuit(session, status, reason).await;
             }
         }
         ctx.candidates = candidates.clone();
@@ -1262,9 +1302,10 @@ impl ProxyHttp for HydraProxy {
                             return Ok(true);
                         }
                         // The body was delivered to the client in full: this is the
-                        // provider-side health evidence the breaker wants. A
-                        // model-less passthrough deliberately does not touch the
-                        // breaker.
+                        // provider-side health evidence the breaker wants. In pair
+                        // scope a model-less passthrough has no pair and deliberately
+                        // stays out of the breaker; in provider rollback scope it
+                        // clears the host streak.
                         self.record_upstream_success(&cand.provider_id, model_for_route.as_deref());
                         return Ok(true);
                     } else {
@@ -1692,22 +1733,25 @@ impl HydraProxy {
     /// Attribute a provider-side failure to the host or pair scope. Model-less
     /// passthrough requests never touch the breaker.
     fn record_upstream_failure(&self, provider_id: &str, model_key: Option<&str>, host: bool) {
-        let Some(model) = model_key.filter(|m| !m.is_empty()) else {
-            return;
-        };
+        let model = model_key.filter(|m| !m.is_empty());
         let use_host = host || self.state.proxy.breaker.scope == BreakerScope::Provider;
         if use_host {
             self.state.breaker.on_failure(provider_id);
-        } else {
+        } else if let Some(model) = model {
             self.state.breaker.on_pair_failure(provider_id, model);
         }
+        // Pair scope + model-less passthrough: no pair exists, so no event.
     }
 
     /// Record a completed real response for the attempted `(provider, model)`
-    /// pair (and reset the host streak). Model-less passthrough is skipped.
+    /// pair (and reset the host streak). In provider-rollback scope a
+    /// model-less passthrough success clears the HOST streak; in pair scope it
+    /// has no pair to clear and deliberately stays out of the breaker.
     fn record_upstream_success(&self, provider_id: &str, model_key: Option<&str>) {
         if let Some(model) = model_key.filter(|m| !m.is_empty()) {
             self.state.breaker.on_success_for(provider_id, model);
+        } else if self.state.proxy.breaker.scope == BreakerScope::Provider {
+            self.state.breaker.on_host_success(provider_id);
         }
     }
 
@@ -1950,12 +1994,24 @@ async fn short_circuit_rate_limited(
 /// mode passthrough is just a one-element failover loop — no upstream_peer /
 /// retry-buffer machinery.
 ///
+/// Host-dead exclusion applies in `provider` rollback scope only (where
+/// model-less failures are host-accounted); pair scope stays breaker-blind for
+/// model-less passthrough because no `(provider, model)` pair exists.
+///
 /// Returns `None` when no live provider exists (caller maps to 503).
-fn passthrough_candidates(cfg: &ConfigData, tenant_id: &str) -> Option<Vec<Candidate>> {
+fn passthrough_candidates(
+    cfg: &ConfigData,
+    tenant_id: &str,
+    breaker: &CircuitBreaker,
+    scope: BreakerScope,
+) -> Option<Vec<Candidate>> {
     let providers = cfg.tenant_providers.get(tenant_id)?;
     let mut pids: Vec<&String> = providers.iter().collect();
     pids.sort(); // deterministic ordering
     for pid in pids {
+        if scope == BreakerScope::Provider && breaker.is_host_dead(pid) {
+            continue;
+        }
         let Some(provider) = cfg.providers.get(pid) else {
             continue;
         };
@@ -1978,6 +2034,39 @@ fn passthrough_candidates(cfg: &ConfigData, tenant_id: &str) -> Option<Vec<Candi
         }]);
     }
     None
+}
+
+/// Take at most one dead pair canary slot for this request. Host-dead
+/// providers are revived by the background host probe, not by request traffic;
+/// only `DeadTier::Pair` is considered here.
+fn take_pair_canary_candidate(
+    breaker: &CircuitBreaker,
+    dead_candidates: &[DeadCandidate],
+    model_key: &str,
+) -> Option<Candidate> {
+    for d in dead_candidates {
+        if d.tier != DeadTier::Pair {
+            continue;
+        }
+        if breaker.canary_take_pair(&d.candidate.provider_id, model_key) {
+            return Some(d.candidate.clone());
+        }
+    }
+    None
+}
+
+/// Compose the failover order: the canary (when a token was granted) goes
+/// FIRST; live SWRR-ordered candidates keep their relative order.
+fn canary_order(live: Vec<Candidate>, canary: Option<Candidate>) -> Vec<Candidate> {
+    match canary {
+        None => live,
+        Some(c) => {
+            let mut out = Vec::with_capacity(live.len() + 1);
+            out.push(c);
+            out.extend(live);
+            out
+        }
+    }
 }
 
 /// Record one `hydra_candidate_skipped_total` per provider that candidate
@@ -2246,5 +2335,54 @@ mod tests {
         // mismatch.
         note_for(Some("[::1]:8080"), Some("http://[::1]:8080/v1/x"));
         assert_eq!(crate::tls::host_authority_mismatch_count(), before + 1);
+    }
+
+    fn cand(id: &str) -> Candidate {
+        Candidate {
+            provider_id: id.to_string(),
+            endpoint: format!("http://{id}"),
+            weight: 1,
+        }
+    }
+
+    #[test]
+    fn canary_takes_the_front_slot() {
+        let order = canary_order(vec![cand("3")], Some(cand("4")));
+        let ids: Vec<&str> = order.iter().map(|c| c.provider_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["4", "3"],
+            "the failover loop breaks on first success; the canary must be dialled first"
+        );
+    }
+
+    #[test]
+    fn no_token_leaves_only_live_candidates() {
+        let order = canary_order(vec![cand("3")], None);
+        let ids: Vec<&str> = order.iter().map(|c| c.provider_id.as_str()).collect();
+        assert_eq!(ids, vec!["3"]);
+    }
+
+    #[test]
+    fn pair_canary_is_single_flight_and_ignores_host_tier() {
+        let b = CircuitBreaker::new(hydra_core::breaker::BreakerConfig::new(1))
+            .with_canary_tuning(Duration::ZERO, Duration::from_secs(60));
+        b.on_pair_failure("p_pair", "m1");
+        let dead = vec![
+            DeadCandidate {
+                candidate: cand("p_host"),
+                tier: DeadTier::Host,
+            },
+            DeadCandidate {
+                candidate: cand("p_pair"),
+                tier: DeadTier::Pair,
+            },
+        ];
+        let taken = take_pair_canary_candidate(&b, &dead, "m1").expect("pair canary");
+        assert_eq!(taken.provider_id, "p_pair");
+        assert!(
+            take_pair_canary_candidate(&b, &dead, "m1").is_none(),
+            "second request inside the interval gets no pair token"
+        );
     }
 }

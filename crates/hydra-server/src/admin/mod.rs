@@ -617,7 +617,7 @@ impl AdminService {
             return handlers::breaker_list(&self.state);
         }
         if parts.len() == 2 && parts[0] == "breaker" && method == "DELETE" {
-            return handlers::breaker_reset(&self.state, parts[1]);
+            return handlers::breaker_reset(&self.state, parts[1]).await;
         }
         // Concurrency admission snapshot (design §10 / §13.2).
         if parts == ["concurrency"] && method == "GET" {

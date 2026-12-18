@@ -47,6 +47,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +55,7 @@ DIR = os.path.join(ROOT, ".acceptance", "upstream-connect-test")
 BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra"))
 ADMIN, DATA, UPSTREAM, SILENT = 18850, 18851, 18859, 18858
 TOKEN = "hydra-connect-admin-2026"
+CLIENT_KEY = None
 # RFC 5737 TEST-NET-1: reserved for documentation, never routed. A connect here hangs.
 BLACK_HOLE = "192.0.2.1:9"
 FIRST_BYTE = 3          # seconds: keep the drill fast, the bound is what matters
@@ -143,7 +145,7 @@ def admin(method, path, body=None, port=ADMIN):
 
 def proxied(model="echo", host="connect.local", timeout=40, port=DATA):
     st, body, elapsed = call("POST", f"http://127.0.0.1:{port}/v1/chat/completions",
-                             token="sk-tenant-1", host=host, timeout=timeout,
+                             token=CLIENT_KEY, host=host, timeout=timeout,
                              body={"model": model, "messages": [{"role": "user", "content": "hi"}]})
     return st, body, elapsed
 
@@ -197,6 +199,7 @@ def metric_sum(port, name, needle=None):
 
 
 def seed(dead_endpoint, silent=False):
+    global CLIENT_KEY
     rows = [
         ("providers", {"id": "p-live", "key": "p-live", "name": "LIVE",
                        "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -213,7 +216,8 @@ def seed(dead_endpoint, silent=False):
         ("provider-keys", {"id": "pk-dead", "provider_id": "p-dead", "api_key": "sk-dead",
                            "created_at": ""}),
         ("tenants", {"id": "t1", "name": "T", "domain": "connect.local",
-                     "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                     "enabled": True, "cert_key": None, "cert_file": None,
+                     "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": "tp-live", "tenant_id": "t1", "provider_id": "p-live",
                               "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": "tp-dead", "tenant_id": "t1", "provider_id": "p-dead",
@@ -225,11 +229,14 @@ def seed(dead_endpoint, silent=False):
         st, out = admin("POST", f"/{path}", body)
         if st not in (200, 201):
             raise SystemExit(f"[connect-bound] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain="connect.local")["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
 
 def main():
+    global CLIENT_KEY
     if not os.path.exists(BIN):
         print(f"[connect-bound] CANNOT VERIFY: {BIN} is not built", file=sys.stderr)
         return 2
@@ -343,8 +350,8 @@ def main():
                 ("provider-keys", {"id": "pk-mute", "provider_id": "p-mute", "api_key": "sk-mute",
                                    "created_at": ""}),
                 ("tenants", {"id": "t1", "name": "T", "domain": "connect.local",
-                             "cert_key": None, "cert_file": None, "created_at": "",
-                             "updated_at": ""}),
+                             "enabled": True, "cert_key": None, "cert_file": None,
+                             "created_at": "", "updated_at": ""}),
                 ("tenant-providers", {"id": "tp-live", "tenant_id": "t1", "provider_id": "p-live",
                                       "created_at": "", "updated_at": ""}),
                 ("tenant-providers", {"id": "tp-mute", "tenant_id": "t1", "provider_id": "p-mute",
@@ -358,6 +365,9 @@ def main():
                 if st not in (200, 201):
                     ok_seed = False
                     check(f"U4: seeding {path}", False, f"HTTP {st} {out[:100]}")
+            admin_call = lambda m, p, b=None: admin(m, p, b, port=ADMIN + 10)
+            CLIENT_KEY = seed_tenant_access(admin_call, call, data_url=DATA + 10,
+                                            tenant_id="t1", domain="connect.local")["client_key"]
             admin("POST", "/reload", {}, port=ADMIN + 10)
             time.sleep(0.3)
             if ok_seed:

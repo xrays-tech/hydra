@@ -38,6 +38,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -45,6 +46,7 @@ DIR = os.path.join(ROOT, ".acceptance", "listener-signals-test")
 BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra"))
 TOKEN = "hydra-listener-admin-2026"
 DOMAIN = "listener.local"
+CLIENT_KEY = None
 UPSTREAM = 18729
 CERT = {"pem": None, "key": None}
 
@@ -190,7 +192,8 @@ def kill_our_instances():
 
 
 def seed(admin, with_cert):
-    tenant = {"id": "t1", "name": "T", "domain": DOMAIN,
+    global CLIENT_KEY
+    tenant = {"id": "t1", "name": "T", "domain": DOMAIN, "enabled": True,
               "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}
     if with_cert:
         tenant["cert_pem"] = CERT["pem"]
@@ -212,6 +215,10 @@ def seed(admin, with_cert):
         st, out = call("POST", f"http://127.0.0.1:{admin}/api/v1/{path}", token=TOKEN, body=body)
         if st not in (200, 201):
             raise SystemExit(f"[listener] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    admin_call = lambda m, p, b=None: call(m, f"http://127.0.0.1:{admin}/api/v1{p}",
+                                            token=TOKEN, body=b)
+    CLIENT_KEY = seed_tenant_access(admin_call, call, data_url=admin + 1, tenant_id="t1",
+                                    domain=DOMAIN)["client_key"]
     call("POST", f"http://127.0.0.1:{admin}/api/v1/reload", token=TOKEN, body={})
     time.sleep(0.3)
 
@@ -404,7 +411,7 @@ def main():
                       "(the no-false-alarms direction)",
                       s4["tls"] == 1.0 and (s4["certs"] or 0) >= 1 and s4["misconfig"] == 0
                       and s4["plain"] == 1.0, f"{s4}")
-                st4, out4 = https_with_sni(tls_port, DOMAIN, "sk-tenant-1")
+                st4, out4 = https_with_sni(tls_port, DOMAIN, CLIENT_KEY)
                 announce("L4 the HTTPS request with SNI", f"HTTP {st4} {out4[:70]}")
                 check("L4: ...and the TLS listener really serves that tenant: an HTTPS request "
                       "carrying its SNI answers 200",

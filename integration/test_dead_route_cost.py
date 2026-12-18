@@ -43,6 +43,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -51,6 +52,7 @@ BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra")
 ADMIN, DATA, UPSTREAM = 18840, 18841, 18849
 ADMIN2, DATA2 = ADMIN + 10, DATA + 10
 TOKEN = "hydra-deadroute-admin-2026"
+CLIENT_KEY = None
 BLACK_HOLE = "192.0.2.1:9"
 CONNECT_DEFAULT = 10          # seconds — the SHIPPED default, deliberately not overridden
 THRESHOLD = 5                 # breaker_wrap.rs / design §8.4
@@ -124,7 +126,7 @@ def admin(method, path, body=None, port=ADMIN):
 
 def proxied(host, port=DATA, timeout=90):
     st, body, elapsed = call("POST", f"http://127.0.0.1:{port}/v1/chat/completions",
-                             token="sk-tenant-1", host=host, timeout=timeout,
+                             token=CLIENT_KEY, host=host, timeout=timeout,
                              body={"model": "echo", "messages": [{"role": "user", "content": "hi"}]})
     return st, body, elapsed
 
@@ -187,6 +189,7 @@ def provider(pid, endpoint, admin_port=ADMIN):
 
 
 def seed(dead_endpoint, dead_only=False, admin_port=ADMIN):
+    global CLIENT_KEY
     rows = [("providers", {"id": "p-dead", "key": "p-dead", "name": "DEAD",
                            "endpoint": dead_endpoint, "weight": 1,
                            "created_at": "", "updated_at": ""}),
@@ -204,7 +207,8 @@ def seed(dead_endpoint, dead_only=False, admin_port=ADMIN):
                  ("provider-keys", {"id": "pk-live", "provider_id": "p-live", "api_key": "sk-live",
                                     "created_at": ""})]
     rows += [("tenants", {"id": "t1", "name": "T", "domain": "deadroute.local",
-                          "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                          "enabled": True, "cert_key": None, "cert_file": None,
+                          "created_at": "", "updated_at": ""}),
              ("tenant-providers", {"id": "tp-dead", "tenant_id": "t1", "provider_id": "p-dead",
                                    "created_at": "", "updated_at": ""}),
              ("tenant-models", {"id": "tm1", "tenant_id": "t1", "model_key": "echo",
@@ -217,6 +221,9 @@ def seed(dead_endpoint, dead_only=False, admin_port=ADMIN):
         st, out = admin("POST", f"/{path}", body, port=admin_port)
         if st not in (200, 201):
             raise SystemExit(f"[dead-route] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    admin_call = lambda m, p, b=None: admin(m, p, b, port=admin_port)
+    CLIENT_KEY = seed_tenant_access(admin_call, call, data_url=admin_port + 1, tenant_id="t1",
+                                    domain="deadroute.local")["client_key"]
     admin("POST", "/reload", {}, port=admin_port)
     time.sleep(0.3)
 

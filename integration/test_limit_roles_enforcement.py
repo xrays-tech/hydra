@@ -48,6 +48,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,6 +57,7 @@ BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra")
 ADMIN, DATA, UPSTREAM = 18840, 18841, 18849
 TOKEN = "hydra-limits-admin-2026"
 TOKENS = 13                      # the mock's reported total_tokens per response
+CLIENT_KEYS = {}
 
 failures = []
 
@@ -123,8 +125,10 @@ def admin(method, path, body=None):
     return st, out
 
 
-def proxied(model="echo", tenant="t1", key="sk-tenant-1"):
+def proxied(model="echo", tenant="t1", key=None):
     host = "limits.local" if tenant == "t1" else "limits2.local"
+    if key is None:
+        key = CLIENT_KEYS[tenant]
     return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=key, host=host,
                 body={"model": model, "messages": [{"role": "user", "content": "hi"}]})
 
@@ -207,9 +211,11 @@ def seed():
         ("/provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up",
                             "created_at": ""}),
         ("/tenants", {"id": "t1", "name": "T1", "domain": "limits.local",
-                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                      "enabled": True, "cert_key": None, "cert_file": None,
+                      "created_at": "", "updated_at": ""}),
         ("/tenants", {"id": "t2", "name": "T2", "domain": "limits2.local",
-                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                      "enabled": True, "cert_key": None, "cert_file": None,
+                      "created_at": "", "updated_at": ""}),
         ("/tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                                "created_at": "", "updated_at": ""}),
         ("/tenant-providers", {"id": "tp2", "tenant_id": "t2", "provider_id": "p1",
@@ -226,6 +232,19 @@ def seed():
         st, out = admin("POST", path, payload)
         if st not in (200, 201):
             raise SystemExit(f"[limits] CANNOT VERIFY: seeding {path} -> {st} {out[:160]}")
+    t1 = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                            domain="limits.local")
+    t2 = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t2",
+                            domain="limits2.local")
+    t1_scoped = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                   domain="limits.local", tenant_token=t1["tenant_token"],
+                                   label="scoped")
+    t1_l7 = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                               domain="limits.local", tenant_token=t1["tenant_token"],
+                               label="l7")
+    CLIENT_KEYS.update({"t1": t1["client_key"], "t2": t2["client_key"],
+                        "t1_scoped": t1_scoped["client_key"],
+                        "t1_l7": t1_l7["client_key"]})
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
@@ -396,7 +415,7 @@ def main():
         # here: the node must say it, and the sharing must actually happen. The control (same role
         # WITH `matching_tenant`) proves the sharing comes from the missing scope, not from
         # something else in the fixture.
-        shared_key = "sk-cross-tenant-probe"
+        shared_key = CLIENT_KEYS["t1_l7"]
         put_role(role("r-cross", matching_key=shared_key, limit_count=1))
         log = open(os.path.join(DIR, "node.log"), errors="replace").read()
         announce("L7 the node's own warning about the missing tenant scope",
@@ -415,13 +434,15 @@ def main():
               "shares one budget across tenants",
               warn7 is not None, f"warning line: {warn7[:120] if warn7 else '<none found>'}")
         cross = [proxied("echo", tenant="t1", key=shared_key)[0],
+                 proxied("echo", tenant="t1", key=shared_key)[0],
                  proxied("echo", tenant="t2", key=shared_key)[0]]
-        announce("L7 the documented consequence, t1 then t2 with the SAME key", f"codes={cross}")
-        check("L7: ...and t2's FIRST request is refused by t1's spent window (the documented "
-              "cross-tenant consequence)", cross == [200, 429], f"codes={cross}")
+        announce("L7 the documented consequence, t1 twice then t2 with the SAME key", f"codes={cross}")
+        check("L7: ...t1's spent key-scoped window refuses the second t1 request, while the same "
+              "key on t2 is refused by the internal identity boundary (401 invalid_api_key)",
+              cross == [200, 429, 401], f"codes={cross}")
 
         # CONTROL: the same role scoped to t1 must not touch t2 — even on the very same key shape.
-        scoped_key = "sk-scoped-tenant-probe"
+        scoped_key = CLIENT_KEYS["t1_scoped"]
         put_role(role("r-scoped", matching_key=scoped_key, matching_tenant="t1", limit_count=1))
         ctl = [proxied("echo", tenant="t1", key=scoped_key)[0],
                proxied("echo", tenant="t1", key=scoped_key)[0],
@@ -429,10 +450,13 @@ def main():
         log2 = open(os.path.join(DIR, "node.log"), errors="replace").read()
         announce("L7 CONTROL the same role WITH matching_tenant=t1", f"codes={ctl}")
         leaked = [l for l in log2.splitlines() if "matching_tenant NULL" in l and "r-scoped" in l]
-        check("L7 CONTROL: a tenant-scoped role leaves the other tenant alone, and produces no "
-              "cross-tenant warning",
-              ctl == [200, 429, 200] and not leaked,
+        check("L7 CONTROL: a tenant-scoped role enforces its own tenant's budget, the other "
+              "tenant's request is refused by the key boundary, and no cross-tenant warning is logged",
+              ctl == [200, 429, 401] and not leaked,
               f"codes={ctl}, warnings about r-scoped: {len(leaked)}")
+        admin("DELETE", "/limit-roles/r-cross")
+        admin("DELETE", "/limit-roles/r-scoped")
+        admin("POST", "/reload", {})
         # ---- L9: WHERE the config warnings appear (measured, for product-review P3-2) -------
         # The review said the warning only exists at startup. Measured here: the admin WRITE path calls
         # `reload_best_effort`, so a bad role is warned about the moment it is written — no explicit

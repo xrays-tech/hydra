@@ -939,10 +939,18 @@ curl -X DELETE http://127.0.0.1:8081/api/v1/breaker/p-openai-failover \
   -H "Authorization: Bearer $T"
 # → { "reset": "...", "was_dead": true, "was_local_dead": false,
 #     "was_cluster_dead": false, "was_pair_dead": true,
-#     "dead": [], "dead_pairs": [] }
+#     "cluster_reset": true, "dead": [], "dead_pairs": [] }
 
-The reset is **node-local**. It withdraws this node's Redis vote; other nodes
-converge through the existing vote TTL/sync (or their own reset).
+In cluster mode the reset is **cluster-wide** through a bounded Redis tombstone
+(`hydra:{br}:v2:reset:{provider}`, index `hydra:{br}:v2:resets`, TTL 60 s).
+Every node applies it on its next 1 s sync tick: local host/pair state is
+cleared and that node's vote is withdrawn. A genuine new failure after the
+reset re-trips and re-votes normally — the tombstone is a clear, not a
+suppression window. `cluster_reset: false` means this node had no shared Redis
+or the publish failed; the local reset still succeeded. Mixed-version fleets:
+old binaries ignore the tombstone (they still converge by probe/their own
+reset), but they keep writing the same legacy host-vote keys, so a new node
+reading an old provider-level vote as Host is correct, not collateral.
 ```
 
 ### 6.2 `status = -1` semantics (design §8.4)
@@ -956,24 +964,26 @@ authoritative "live" view, and `status` as a human override.
 
 ### 6.3 Probe strategy & tuning
 
-Measured end-to-end 2026-09-30 (`integration/test_breaker_probe_revival.py`) — the revival
-promise in the paragraph above is real, and so are its two sharp edges:
+Measured end-to-end 2026-09-30 and reworked 2026-12-18
+(`integration/test_breaker_probe_revival.py`) — host revival and pair revival are
+now deliberately different mechanisms:
 
-| Situation | Measured |
+| Situation | Behaviour |
 |---|---|
-| A provider that **genuinely recovers** (its probe path answers again) | leaves the dead-set **on its own in 9.5 s** (probe interval 10 s) — **no traffic and no manual reset needed**, and it serves immediately after |
-| A provider whose **chat** path is 100 % broken but whose `GET /v1/models` answers **404** | **revived anyway** after 10.0 s, so the next requests fail again: trip → revive → trip, i.e. **flapping**. This is the blind spot §9.1 records: the probe path is not a path a real inference request uses, and any status **`< 500` counts as healthy** |
-| A provider answering **5xx** on the probe path | **stays dead** (deliberately: reviving on any response made a 500-ing provider flap). Note this is what the code does — the earlier version of this section said "any HTTP response (even a 401/429) is alive", which was wrong above 4xx |
+| A **host-dead** provider genuinely recovers (its probe path answers) | the background probe clears the **host** scope in ≤ ~10 s; it serves immediately after. This is the only thing the probe revives. |
+| A **pair-dead** provider recovers (chat works again) | the probe does **not** clear it. After a **30 s** cool-down, the first real request for that pair is a single-flight canary dialled at the **front** of the failover order; a 2xx clears only that pair. One canary per pair per 10 s. If the pair died from a **post-send** failure (first-byte timeout / reset after write), that canary request itself can take up to the first-byte bound and return 502 instead of failing over to a live sibling (post-send failures are never replayed, to avoid double billing); 5xx/connect-dead pairs fail over normally. This is bounded to one request per interval per pair and is the accepted cost of real-traffic revival. |
+| A provider whose **chat** path is 100 % broken but whose `GET /v1/models` answers **404** | the host probe can clear the **host** scope (the host really is answering), but pair state stays dead because pair evidence is real traffic. No more trip → probe-revive → trip pair flap. |
+| A provider answering **5xx** on the probe path | host stays dead (deliberately: reviving on any response made a 500-ing provider flap). |
 
 - The HTTP probe treats **any status `< 500`** as "host alive" — a 401/429/404 means the host
   answered (unauthenticated, throttled, or without that route), while a 5xx means it is still
-  failing. A bare TCP connect is the fallback when the HTTP probe itself errors (DNS, TLS,
-  timeout).
+  failing. A bare TCP connect is the fallback **only for a connect-class, non-timeout** HTTP
+  error (DNS/TLS/refused); an HTTP timeout never revives.
 - `threshold` (**5**) and `probe_interval` (**10 s**) remain compiled-in defaults
   (`hydra-server/src/proxy/config.rs::BreakerPolicy::default()`). The scope is read from
-  `HYDRA_BREAKER_SCOPE` (`pair` default / `provider` rollback). An operator who wants a
-  provider back sooner than the probe does has `DELETE /api/v1/breaker/{id}` (§6.1). In
-  cluster mode `HYDRA_BREAKER_QUORUM` is also read (see §13).
+  `HYDRA_BREAKER_SCOPE` (`pair` default / `provider` rollback); an invalid value now
+  **refuses startup** instead of silently keeping pair. In cluster mode
+  `HYDRA_BREAKER_QUORUM` is also read (see §13).
 
 ---
 
@@ -1165,15 +1175,14 @@ with `&["protocol"]`). Note the metric-name family: listener signals live under
 `hydra_listener_*`; there is deliberately **no** `hydra_proxy_listener_*` alias —
 two names for one signal would mean two owners.
 
-> **Known blind spot in the breaker PROBE (audit §7-1, deliberately NOT fixed).**
-> A revived-by-probe decision treats any response status `< 500` as "healthy", and
-> the probe hits a path that a real inference request never uses — so an upstream
-> that accepts connections and returns e.g. 404 to the probe (or that is merely
-> slow to answer) can be revived while genuine traffic still fails. Whether 4xx
-> should count as healthy, and whether the probe should exercise the real
-> inference path with a real credential, is a PRODUCT decision that needs real
-> credentials to validate; it is recorded here rather than silently "fixed" by
-> adding switches whose defaults preserve the blind spot.
+> **Probe scope (updated 2026-12-18).** The probe answers only "is the HOST
+> reachable/answering?" — any status `< 500` counts as host-alive, because an
+> unauthenticated `/v1/models` commonly returns 401/403/404. It now clears ONLY
+> the host scope; pair scopes require real traffic. A provider whose chat path is
+> broken but whose probe path answers 404 can therefore have its host scope
+> revived while the broken pair stays dead, and the pair is retried only through
+> the 30 s real-traffic canary. This avoids the old pair flap without pretending
+> the probe path is an inference path.
 >
 > What IS fixed: the per-attempt **first-byte bound** (`HYDRA_UPSTREAM_FIRST_BYTE_TIMEOUT_SECS`,
 > default 30s), which bounds response HEADERS. Without it a "connected but silent"
@@ -1504,7 +1513,7 @@ Other runtime knobs (unchanged by the cluster rewrite):
 |---|---|
 | `HYDRA_UPSTREAM_CONNECT_TIMEOUT_SECS` | TCP/TLS connect bound (default **10**); must be strictly below the first-byte bound. `0`/garbage falls back. |
 | `HYDRA_UPSTREAM_FIRST_BYTE_TIMEOUT_SECS` | Response-header bound (default 30); `0` falls back. |
-| `HYDRA_BREAKER_SCOPE` | `pair` (default) isolates a `(provider, model)` failure; `provider` restores the legacy provider-wide attribution. Invalid values keep `pair`. |
+| `HYDRA_BREAKER_SCOPE` | `pair` (default) isolates a `(provider, model)` failure; `provider` restores the legacy provider-wide attribution. Any other value **refuses startup** (a typo must not silently weaken the scope). |
 | `HYDRA_UPSTREAM_STREAM_IDLE_TIMEOUT_SECS` | Max gap between streamed body chunks (default 120); `0` rejected. |
 | `HYDRA_MAX_REQUEST_BODY_HARD` | Request-body hard cap in bytes (default 33554432 = 32 MiB); exceed ⇒ 413. |
 | `HYDRA_REQUEST_BODY_TIMEOUT_SECS` | Total request-body read deadline (default 60); exceed ⇒ 408. |
@@ -1663,8 +1672,10 @@ commit.
 - **MySQL portability subset**: booleans are `SMALLINT` 0/1 and `expires_at` stays RFC3339
   text (lexicographic compare); see `migrations/mysql/0001_init.sql`.
 - Breaker `threshold` (5) and `probe_interval` (10s) remain compiled-in; the scope
-  rollback is `HYDRA_BREAKER_SCOPE=provider`, and the reset lever is
-  `DELETE /api/v1/breaker/{id}` (node-local).
+  rollback is `HYDRA_BREAKER_SCOPE=provider`. Pair recovery is a real-traffic
+  canary (30 s cool-down); host recovery is the background probe. In cluster mode the
+  reset lever `DELETE /api/v1/breaker/{id}` publishes a 60 s tombstone and converges
+  every new node within a sync tick (old nodes ignore it; see §6.1).
 - `HYDRA_FAILOVER_GRACE_MS` was never wired and is retired (§13.3b). `HYDRA_BREAKER_QUORUM`
   uses an in-code default (`1`) **and is read**. `HYDRA_RATE_LIMIT_FAIL_MODE` **does not
   exist at all**: the Redis rate-limit path is hard-coded fail-open.

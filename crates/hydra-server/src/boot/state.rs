@@ -164,7 +164,8 @@ pub(crate) fn proxy_config_from_env() -> Result<ProxyConfig, Box<dyn std::error:
         breaker: hydra_server::proxy::config::BreakerPolicy {
             scope: hydra_server::proxy::config::parse_breaker_scope(
                 std::env::var("HYDRA_BREAKER_SCOPE").ok().as_deref(),
-            ),
+            )
+            .map_err(Box::<dyn std::error::Error>::from)?,
             ..Default::default()
         },
         ..ProxyConfig::default()

@@ -25,8 +25,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 /// Which dead scope holds a `(provider, model)` candidate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeadTier {
     /// The whole provider is unreachable (DNS/TCP/TLS/refused). Excludes every
     /// model served by that provider row.

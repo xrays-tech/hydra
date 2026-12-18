@@ -40,6 +40,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -51,6 +52,7 @@ DOMAIN = "drop.local"
 BURST = 3000                # the channel is 256 deep AND the loop keeps draining until the
                             # first batch flush starts backing off, so 400 was not enough (measured)
 REASONS = {"channel_full", "channel_closed", "retention_cap", "shutdown_unflushed"}
+CLIENT_KEY = "sk-tenant-1"
 
 failures = []
 
@@ -159,8 +161,8 @@ def admin(method, path, body=None):
     return call(method, f"http://127.0.0.1:{ADMIN}/api/v1{path}", token=TOKEN, body=body)
 
 
-def proxied(key="sk-drop-1"):
-    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=key, host=DOMAIN,
+def proxied():
+    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=CLIENT_KEY, host=DOMAIN,
                 body={"model": "echo", "messages": [{"role": "user", "content": "hi"}]})
 
 
@@ -203,6 +205,7 @@ def close_server(server):
 
 
 def seed():
+    global CLIENT_KEY
     rows = [
         ("providers", {"id": "p1", "key": "p1", "name": "P",
                        "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -210,7 +213,7 @@ def seed():
         ("provider-models", {"id": "pm1", "key": "echo", "name": "E", "provider_id": "p1",
                              "status": 1, "created_at": "", "updated_at": ""}),
         ("provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up", "created_at": ""}),
-        ("tenants", {"id": "t1", "name": "T", "domain": DOMAIN,
+        ("tenants", {"id": "t1", "name": "T", "domain": DOMAIN, "enabled": True,
                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                               "created_at": "", "updated_at": ""}),
@@ -221,6 +224,8 @@ def seed():
         st, out = admin("POST", f"/{path}", body)
         if st not in (200, 201):
             raise SystemExit(f"[drop] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain=DOMAIN)["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
@@ -271,7 +276,7 @@ def main():
         seed()
 
         # ---- D0: healthy sink, no drops ---------------------------------------
-        codes = [proxied(f"sk-drop-ok-{i}")[0] for i in range(5)]
+        codes = [proxied()[0] for i in range(5)]
         got_rows = False
         deadline = time.time() + 12
         while time.time() < deadline:
@@ -303,7 +308,7 @@ def main():
         samples_first = None
         for chunk in range(0, BURST, 100):
             for i in range(chunk, chunk + 100):
-                burst.append(proxied(f"sk-drop-burst-{i}")[0])
+                burst.append(proxied()[0])
             if total_drops() > 0:
                 first_drop_at = len(burst)
                 samples_first = drop_samples()
@@ -355,7 +360,7 @@ def main():
                 landed = True
                 break
             time.sleep(0.5)
-        codes3 = [proxied(f"sk-drop-recover-{i}")[0] for i in range(4)]
+        codes3 = [proxied()[0] for i in range(4)]
         time.sleep(1.0)
         drops_after = total_drops()
         announce("D3 after the sink recovered",

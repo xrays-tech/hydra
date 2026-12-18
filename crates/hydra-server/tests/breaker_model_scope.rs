@@ -127,7 +127,10 @@ async fn build_state(
     let store = ConfigStore::load(pool.clone(), Arc::new(StaticKeyProvider::new([1u8; 32], 1)))
         .await
         .expect("ConfigStore::load");
-    let breaker = Arc::new(CircuitBreaker::new(BreakerConfig::new(1)));
+    let breaker = Arc::new(
+        CircuitBreaker::new(BreakerConfig::new(1))
+            .with_canary_tuning(Duration::ZERO, Duration::ZERO),
+    );
     let proxy = ProxyConfig {
         breaker: BreakerPolicy {
             scope,
@@ -361,4 +364,75 @@ async fn provider_scope_restores_the_legacy_collateral_break() {
         s2, 503,
         "legacy provider mode restores the collateral break"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_canary_is_dialled_first_and_recovers_only_that_pair() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("\"model\":\"model-one\""))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"ok","object":"chat.completion","choices":[]}),
+            ),
+        )
+        .mount(&upstream)
+        .await;
+
+    let pool = common::setup_pool().await;
+    seed_world(&pool, &upstream.uri()).await;
+    let (state, breaker) = build_state(&pool, BreakerScope::Pair).await;
+    let root = start_proxy(state);
+    wait_ready(&root).await;
+
+    breaker.on_pair_failure("p1", "model-one");
+    assert_eq!(
+        breaker.dead_tier("p1", "model-one"),
+        Some(hydra_core::breaker::DeadTier::Pair)
+    );
+    let (status, body) = post(&root, r#"{"model":"model-one"}"#).await;
+    assert_eq!(
+        status, 200,
+        "the canary must be dialled and succeed; body={body}"
+    );
+    assert_eq!(
+        breaker.dead_tier("p1", "model-one"),
+        None,
+        "a successful real-traffic canary revives the pair"
+    );
+    let hits = upstream.received_requests().await.unwrap_or_default();
+    assert_eq!(hits.len(), 1, "the canary is a real upstream request");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_scope_model_less_failure_trips_host_and_passthrough_skips_it() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("broken"))
+        .mount(&upstream)
+        .await;
+
+    let pool = common::setup_pool().await;
+    seed_world(&pool, &upstream.uri()).await;
+    let (state, breaker) = build_state(&pool, BreakerScope::Provider).await;
+    let root = start_proxy(state);
+    wait_ready(&root).await;
+
+    let (s1, _) = post(&root, "{}").await;
+    assert_eq!(s1, 500, "the upstream error is surfaced");
+    assert_eq!(
+        breaker.dead_tier("p1", "model-one"),
+        Some(hydra_core::breaker::DeadTier::Host),
+        "provider scope accounts a model-less failure at the host tier"
+    );
+    let before = upstream.received_requests().await.unwrap_or_default().len();
+    let (s2, _) = post(&root, "{}").await;
+    assert_eq!(
+        s2, 503,
+        "passthrough skips a host-dead provider in provider scope"
+    );
+    let after = upstream.received_requests().await.unwrap_or_default().len();
+    assert_eq!(after, before, "the dead provider must not be dialled again");
 }

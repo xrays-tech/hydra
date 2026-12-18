@@ -1477,6 +1477,10 @@ struct BreakerReset {
     was_local_dead: bool,
     was_cluster_dead: bool,
     was_pair_dead: bool,
+    /// True when the reset tombstone was published to the shared Redis for
+    /// peers to apply; false on a single-node build, when Redis is absent, or
+    /// when publication failed (the local reset still succeeded).
+    cluster_reset: bool,
     dead: Vec<String>,
     dead_pairs: Vec<DeadPair>,
 }
@@ -1501,9 +1505,23 @@ pub(super) fn breaker_list(state: &AdminState) -> Resp {
     )
 }
 
-pub(super) fn breaker_reset(state: &AdminState, id: &str) -> Resp {
+pub(super) async fn breaker_reset(state: &AdminState, id: &str) -> Resp {
     let was_dead = state.breaker.is_dead(id);
     let outcome = state.breaker.force_revive(id);
+    #[cfg(feature = "cluster-redis")]
+    let cluster_reset = if let Some(redis) = &state.redis {
+        match crate::redis::breaker::publish_reset(redis.pool(), &state.node_id, id).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(provider = id, error = %e, "cluster breaker reset publish failed; local reset stands");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    #[cfg(not(feature = "cluster-redis"))]
+    let cluster_reset = false;
     let dead_pairs = state
         .breaker
         .dead_pairs()
@@ -1521,6 +1539,7 @@ pub(super) fn breaker_reset(state: &AdminState, id: &str) -> Resp {
             was_local_dead: outcome.was_local_dead,
             was_cluster_dead: outcome.was_cluster_dead,
             was_pair_dead: outcome.was_pair_dead,
+            cluster_reset,
             dead: state.breaker.dead_providers(),
             dead_pairs,
         },

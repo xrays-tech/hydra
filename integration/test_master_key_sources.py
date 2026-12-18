@@ -41,6 +41,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +49,8 @@ DIR = os.path.join(ROOT, ".acceptance", "master-key-test")
 BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra"))
 ADMIN, DATA, UPSTREAM = 18790, 18791, 18799
 TOKEN = "hydra-masterkey-admin-2026"
+CLIENT_KEY = None
+CLIENT_KEYS = {}
 DOMAIN = "masterkey.local"
 SECRET = "sk-master-key-probe-7"
 
@@ -149,7 +152,7 @@ def status_of():
 
 
 def proxied():
-    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token="sk-tenant-1",
+    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=CLIENT_KEY,
                 host=DOMAIN,
                 body={"model": "echo", "messages": [{"role": "user", "content": "hi"}]})
 
@@ -217,6 +220,9 @@ def run_once(label, key_file_bytes=None, inline=None, db=None, extra=None, probe
     first version returned after stopping the node, so every caller's request hit a dead port
     (`HTTP 0`) and three legs failed for that reason alone.
     """
+    global CLIENT_KEY
+    if db in CLIENT_KEYS:
+        CLIENT_KEY = CLIENT_KEYS[db]
     proc = start(label, key_file_bytes, inline, db, extra)
     try:
         started = wait_healthy(budget)
@@ -228,7 +234,8 @@ def run_once(label, key_file_bytes=None, inline=None, db=None, extra=None, probe
         stop(proc)
 
 
-def seed():
+def seed(db=None):
+    global CLIENT_KEY
     rows = [
         ("providers", {"id": "p1", "key": "p1", "name": "P",
                        "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -237,7 +244,8 @@ def seed():
                              "status": 1, "created_at": "", "updated_at": ""}),
         ("provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": SECRET, "created_at": ""}),
         ("tenants", {"id": "t1", "name": "T", "domain": DOMAIN,
-                     "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                     "enabled": True, "cert_key": None, "cert_file": None,
+                     "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                               "created_at": "", "updated_at": ""}),
         ("tenant-models", {"id": "tm1", "tenant_id": "t1", "model_key": "echo",
@@ -247,6 +255,9 @@ def seed():
         st, out = admin("POST", f"/{path}", body)
         if st not in (200, 201):
             raise SystemExit(f"[masterkey] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain=DOMAIN)["client_key"]
+    CLIENT_KEYS[db or db_file("shared")] = CLIENT_KEY
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
@@ -270,7 +281,7 @@ def main():
             print(open(os.path.join(DIR, "s1_inline.log"), errors="replace").read()[-600:],
                   file=sys.stderr)
             return 2
-        seed()
+        seed(db_a)
         st1, _ = proxied()
         check("S1: the inline base64 form serves, and the upstream gets the decrypted key",
               st1 == 200 and RECEIVED.last() == f"Bearer {SECRET}",
@@ -287,7 +298,7 @@ def main():
     proc = start("s2b_seal", key_file_bytes=RAW_B, db=db_b)
     try:
         if wait_healthy():
-            seed()
+            seed(db_b)
             proxied()
         else:
             check("S2: the file form can seal rows in the first place", False, "never healthy")

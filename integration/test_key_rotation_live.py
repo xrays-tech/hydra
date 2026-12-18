@@ -42,6 +42,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +50,7 @@ DIR = os.path.join(ROOT, ".acceptance", "key-rotation-test")
 BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra"))
 ADMIN, DATA, UPSTREAM = 18800, 18801, 18809
 TOKEN = "hydra-keyrot-admin-2026"
+CLIENT_KEY = None
 DOMAIN = "keyrot.local"
 # Two well-formed 32-byte keys (the loader requires a 32-byte key, base64 or hex).
 KEY_A = base64.b64encode(b"A" * 32).decode()
@@ -167,7 +169,7 @@ def admin(method, path, body=None):
 
 
 def proxied():
-    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token="sk-tenant-1",
+    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=CLIENT_KEY,
                 host=DOMAIN,
                 body={"model": "echo", "messages": [{"role": "user", "content": "hi"}]})
 
@@ -238,6 +240,7 @@ def stop(proc):
 
 
 def seed():
+    global CLIENT_KEY
     rows = [
         ("providers", {"id": "p1", "key": "p1", "name": "P",
                        "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -252,7 +255,8 @@ def seed():
         # measured: `POST /api/v1/tenants/t1/cert` is 404 `unknown path`). Without a cert the
         # report's `tenant_certs` column would be untested.
         ("tenants", {"id": "t1", "name": "T", "domain": DOMAIN,
-                     "cert_key": None, "cert_file": None, "created_at": "", "updated_at": "",
+                     "enabled": True, "cert_key": None, "cert_file": None,
+                     "created_at": "", "updated_at": "",
                      "cert_pem": cert_pem(), "cert_key_pem": cert_key_pem()}),
         ("tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                               "created_at": "", "updated_at": ""}),
@@ -263,6 +267,8 @@ def seed():
         st, out = admin("POST", f"/{path}", body)
         if st not in (200, 201):
             raise SystemExit(f"[keyrot] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain=DOMAIN)["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 

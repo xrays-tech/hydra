@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Does a dead provider come back ON ITS OWN — and does the documented probe blind spot bite?
+"""Does a dead provider come back — and by WHICH mechanism?
 
-`design.md` §8.4 promises: "恢复：后台探活任务每 `probe_interval`（默认 10s）对 dead provider 做
-轻量探测（`GET {endpoint}/v1/models` 或 TCP 探活）；成功 → 移出 dead-set 并清零计数". A probe
-task does exist (`breaker_wrap.rs::probe_task`, spawned in `main.rs`, 10 s interval) and it is
-revival-by-`<500` on that ONE path — which `ops.md` §9.1 records as a **known blind spot**
-("a revived-by-probe decision treats any response status `< 500` as healthy, and the probe hits
-a path that a real inference request never uses ... recorded here rather than silently fixed").
+`design.md` §8.4 has two separate recovery paths now. A background probe
+(`breaker_wrap.rs::probe_task`, 10 s interval) issues a real
+`GET {endpoint}/v1/models` and revives the **host** scope on any status `< 500` (401/404 prove
+the host answers). Pair scopes are NOT probed: after a 30 s cool-down the first real request
+for a dead `(provider, model)` pair is a single-flight canary at the front of the failover
+order, and a 2xx clears only that pair.
 
-Neither half has ever been observed on a live node. Round 102 showed a dead route STAYS dead
-until `DELETE /api/v1/breaker/{id}` — but that provider never recovered, so revival was never
-exercised. This drill exercises it, with one provider behind a mock whose answers can be
-switched (so the symptom is not masked by failover):
+The drill uses one provider behind a mock whose answers can be switched (so the symptom is not
+masked by failover):
 
   P0  control: a healthy provider serves the tenant
-  P1  the promised AUTOMATIC revival: a recovered provider (its probe path answers again) leaves
-      the dead-set with NO traffic and NO manual reset — and how long it takes
-  P2  the blind spot, measured: a provider whose CHAT path is 100 % broken but whose
-      `/v1/models` answers **404** is revived anyway, so real requests keep failing after a
-      "successful" revival (this is the tripping/reviving flap an operator sees)
-  P3  the other direction (no false revival): a provider answering **5xx** on the probe path
-      stays dead — the code says reviving on any response made a 500-ing provider flap
+  P1  pair recovery is real-traffic canary: a chat-503 provider trips the PAIR scope; the
+      background probe does NOT clear it. After the 30 s cool-down the next real request is
+      dialled as a canary, returns 200, and clears only that pair
+  P2  a provider whose CHAT path is 100 % broken but whose `/v1/models` answers **404**:
+      the host probe no longer wipes pair state, so waiting past the probe interval leaves the
+      pair dead and the next request stays a bounded 503 (no trip -> probe-revive -> trip flap)
+  P3  no false revival: a provider answering **5xx** on both paths stays dead after the probe
+      interval (the host probe does not treat a 5xx as healthy, and pairs are never probed)
 
 Run: python3 integration/test_breaker_probe_revival.py    # needs target/debug/hydra
 Exit 0 pass · 1 an assertion failed · 2 could not verify.
@@ -37,6 +36,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,7 +46,7 @@ ADMIN, DATA, UPSTREAM = 18830, 18831, 18839
 TOKEN = "hydra-probe-admin-2026"
 THRESHOLD = 5
 PROBE_INTERVAL = 10          # design §8.4 / hydra_core::breaker::BreakerConfig::default
-REVIVAL_BUDGET = PROBE_INTERVAL * 2.5
+CANARY_COOLDOWN = 30         # pair canary cool-down (breaker_wrap.rs)
 
 failures = []
 
@@ -135,7 +135,7 @@ def admin(method, path, body=None):
 
 
 def proxied():
-    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token="sk-tenant-1",
+    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=CLIENT_KEY,
                 host="probe.local",
                 body={"model": "echo", "messages": [{"role": "user", "content": "hi"}]})
 
@@ -177,7 +177,11 @@ def stop(proc):
         proc.wait(timeout=10)
 
 
+CLIENT_KEY = None
+
+
 def seed():
+    global CLIENT_KEY
     rows = [
         ("providers", {"id": "p-trap", "key": "p-trap", "name": "TRAP",
                        "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -187,7 +191,8 @@ def seed():
         ("provider-keys", {"id": "pk1", "provider_id": "p-trap", "api_key": "sk-up",
                            "created_at": ""}),
         ("tenants", {"id": "t1", "name": "T", "domain": "probe.local",
-                     "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                     "enabled": True, "cert_key": None, "cert_file": None,
+                     "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p-trap",
                               "created_at": "", "updated_at": ""}),
         ("tenant-models", {"id": "tm1", "tenant_id": "t1", "model_key": "echo",
@@ -197,6 +202,8 @@ def seed():
         st, out = admin("POST", f"/{path}", body)
         if st not in (200, 201):
             raise SystemExit(f"[breaker-probe] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain="probe.local")["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
@@ -230,7 +237,7 @@ def main():
         check("P0: the healthy provider serves the tenant (control)",
               st0 == 200 and "chatcmpl-probe" in body0, f"HTTP {st0} {body0[:60]}")
 
-        # ---- P1: the promised automatic revival for a RECOVERED provider --------
+        # ---- P1: pair recovery via real-traffic canary -----------------------
         MODE["value"] = "all503"
         codes = trip()
         announce("P1 the tripping requests", f"codes={codes}")
@@ -238,45 +245,44 @@ def main():
               "p-trap" in dead_set(), f"codes={codes} dead={dead_set()}")
         MODE["value"] = "ok"
         t0 = time.time()
-        revived = wait_for(lambda: dead_set() == [], budget=REVIVAL_BUDGET)
-        took = time.time() - t0
+        time.sleep(PROBE_INTERVAL + 1.5)
+        announce("P1 after one probe interval with no traffic", f"dead={dead_set()}")
+        check("P1: the background probe does NOT clear a pair-dead provider",
+              "p-trap" in dead_set(), f"dead={dead_set()}")
+        remaining = CANARY_COOLDOWN + 1.5 - (time.time() - t0)
+        if remaining > 0:
+            time.sleep(remaining)
         st1, body1 = proxied()
-        announce("P1 revival", f"dead-set empty={revived} after {took:.1f}s; next HTTP {st1}")
-        check("P1: a RECOVERED provider leaves the dead-set ON ITS OWN — no traffic, no manual "
-              "reset (design §8.4's probe promise)",
-              revived, f"took {took:.1f}s (probe interval {PROBE_INTERVAL}s)")
-        check("P1: ...and it serves traffic again", st1 == 200 and "chatcmpl-probe" in body1,
-              f"HTTP {st1} {body1[:60]}")
-        check("P1: ...within a couple of probe intervals",
-              took <= REVIVAL_BUDGET, f"{took:.1f}s vs budget {REVIVAL_BUDGET:.0f}s")
+        took = time.time() - t0
+        announce("P1 canary recovery", f"after {took:.1f}s next HTTP {st1}, dead={dead_set()}")
+        check("P1: after the 30 s cool-down a real request is a canary and succeeds",
+              st1 == 200 and "chatcmpl-probe" in body1, f"HTTP {st1} {body1[:60]}")
+        check("P1: ...and a successful canary revives the pair",
+              dead_set() == [], f"dead={dead_set()}")
 
-        # ---- P2: the documented blind spot, measured ---------------------------
+        # ---- P2: 404 probe does not wipe pair state (no flap) ------------------
         MODE["value"] = "models404_chat503"
         codes2 = trip()
         check("P2: a provider whose CHAT path always fails is taken out",
               "p-trap" in dead_set(), f"codes={codes2} dead={dead_set()}")
-        t0 = time.time()
-        revived2 = wait_for(lambda: dead_set() == [], budget=REVIVAL_BUDGET)
-        took2 = time.time() - t0
-        codes3 = [proxied()[0] for _ in range(THRESHOLD)]
-        announce("P2 the blind spot", f"revived={revived2} after {took2:.1f}s "
-                 f"(its /v1/models answers 404, chat answers 503); then codes={codes3}")
-        check("P2: ...but it is REVIVED anyway, because the probe hits `/v1/models` and treats "
-              "any status < 500 as healthy (the blind spot §9.1 records)",
-              revived2, f"revived after {took2:.1f}s while chat was still 100% broken")
-        check("P2: ...so the very next requests fail again (trip → revive → trip: the flap an "
-              "operator sees, with no way to tell it from a real recovery)",
-              all(c != 200 for c in codes3), f"codes={codes3} dead={dead_set()}")
+        time.sleep(PROBE_INTERVAL + 1.5)
+        dead_after = dead_set()
+        st2, _ = proxied()
+        announce("P2 after a probe interval (its /v1/models answers 404, chat 503)",
+                 f"dead={dead_after}; next HTTP {st2}")
+        check("P2: the host probe's 404 does NOT revive the pair",
+              "p-trap" in dead_after, f"dead={dead_after}")
+        check("P2: ...so the next request stays a bounded failure (no trip/revive flap)",
+              st2 != 200 and "p-trap" in dead_set(), f"HTTP {st2} dead={dead_set()}")
 
-        # ---- P3: the other direction — 5xx on the probe path must NOT revive ----
+        # ---- P3: 5xx on the probe path must NOT revive --------------------------
         MODE["value"] = "all500"
         trip()
         check("P3: a provider answering 500 on BOTH paths is in the dead-set",
               "p-trap" in dead_set(), f"dead={dead_set()}")
-        time.sleep(REVIVAL_BUDGET)
-        announce("P3 after waiting one revival budget with no traffic", f"dead={dead_set()}")
-        check("P3: ...and it STAYS dead: a 5xx on the probe path is not a revival (otherwise a "
-              "500-ing provider would flap)",
+        time.sleep(PROBE_INTERVAL + 1.5)
+        announce("P3 after waiting a probe interval with no traffic", f"dead={dead_set()}")
+        check("P3: ...and it STAYS dead: a 5xx is not a revival and pairs are not probed",
               "p-trap" in dead_set(), f"dead={dead_set()}")
     finally:
         stop(node)
@@ -286,8 +292,8 @@ def main():
     if failures:
         print(f"BREAKER PROBE REVIVAL: FAILED ({len(failures)}): " + "; ".join(failures))
         return 1
-    print("BREAKER PROBE REVIVAL: PASSED (automatic revival of a recovered provider, the "
-          "measured 404 blind spot that revives a broken one, and no revival on 5xx)")
+    print("BREAKER PROBE REVIVAL: PASSED (pair canary recovery, probe does not wipe pairs, "
+          "and no revival on 5xx)")
     return 0
 
 

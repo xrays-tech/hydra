@@ -39,6 +39,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _mock_clickhouse import MockClickHouse
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +48,7 @@ BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra")
 ADMIN, DATA, UPSTREAM = 18810, 18811, 18819
 ADMIN2, DATA2 = ADMIN + 10, DATA + 10
 TOKEN = "hydra-drain-admin-2026"
+CLIENT_KEY = None
 DOMAIN = "drain.local"
 
 failures = []
@@ -127,7 +129,7 @@ def admin(method, path, body=None, port=ADMIN):
 
 def proxied(model="slow2", port=DATA, timeout=40):
     st, body, elapsed = call("POST", f"http://127.0.0.1:{port}/v1/chat/completions",
-                             token="sk-tenant-1", host=DOMAIN, timeout=timeout,
+                             token=CLIENT_KEY, host=DOMAIN, timeout=timeout,
                              body={"model": model, "messages": [{"role": "user", "content": "hi"}]})
     return st, body, elapsed
 
@@ -157,13 +159,15 @@ def wait_healthy(port=ADMIN, budget=25.0):
 
 
 def seed(admin_port=ADMIN, models=("slow2", "slow3")):
+    global CLIENT_KEY
     rows = [("providers", {"id": "p1", "key": "p1", "name": "P",
                            "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
                            "created_at": "", "updated_at": ""}),
             ("provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up",
                                "created_at": ""}),
             ("tenants", {"id": "t1", "name": "T", "domain": DOMAIN,
-                         "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                         "enabled": True, "cert_key": None, "cert_file": None,
+                         "created_at": "", "updated_at": ""}),
             ("tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                                   "created_at": "", "updated_at": ""})]
     for i, model in enumerate(models):
@@ -176,6 +180,9 @@ def seed(admin_port=ADMIN, models=("slow2", "slow3")):
         st, out = admin("POST", f"/{path}", body, port=admin_port)
         if st not in (200, 201):
             raise SystemExit(f"[drain] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    admin_call = lambda m, p, b=None: admin(m, p, b, port=admin_port)
+    CLIENT_KEY = seed_tenant_access(admin_call, call, data_url=admin_port + 1, tenant_id="t1",
+                                    domain=DOMAIN)["client_key"]
     admin("POST", "/reload", {}, port=admin_port)
     time.sleep(0.3)
 

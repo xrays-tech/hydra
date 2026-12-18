@@ -547,3 +547,48 @@ async fn forwarded_provider_error_uses_content_length_not_chunked() {
     let resp_body = resp.text().await.expect("body");
     assert!(resp_body.contains("provider_error"), "body: {resp_body}");
 }
+
+/// **OpenAI Responses streaming SSE → usage sink**: `/v1/responses` is a
+/// Generic route in Hydra, but its usage object uses `input_tokens`,
+/// `output_tokens`, and `input_tokens_details.cached_tokens`. All three must
+/// reach the sink (the cached field is Responses-specific).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn responses_streaming_usage_persists_to_the_sink() {
+    let upstream = MockServer::start().await;
+    let sse = concat!(
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":28328,\"input_tokens_details\":{\"cached_tokens\":16384},\"output_tokens\":1613,\"total_tokens\":29941}}}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse.to_string()),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let pool = common::setup_pool().await;
+    seed_routed(&pool, &upstream.uri(), "gpt-4").await;
+    let (state, sink) = build_state_with_recording_sink(pool.clone()).await;
+    let root = start_proxy(state);
+    let url = format!("{root}/v1/responses");
+    let client = test_client();
+    let body = r#"{"model":"gpt-4","stream":true,"input":"hi"}"#;
+
+    let resp = send_until_ready(&client, &url, body).await;
+    assert_eq!(resp.status(), 200);
+    let resp_body = resp.text().await.expect("body");
+    assert!(resp_body.contains("response.completed"));
+    let row = sink.wait_for_a_record().await;
+    assert_eq!(row.model_key, "gpt-4");
+    assert_eq!(row.prompt, Some(28328));
+    assert_eq!(row.completion, Some(1613));
+    assert_eq!(
+        row.cached,
+        Some(16384),
+        "Responses input_tokens_details maps to cache-hit"
+    );
+}

@@ -41,6 +41,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,6 +53,7 @@ CAP = 65536               # HYDRA_MAX_REQUEST_BODY_HARD for this drill (64 KiB)
 BODY_TIMEOUT = 2          # HYDRA_REQUEST_BODY_TIMEOUT_SECS for this drill
 DOMAIN = "body.local"
 TENANT_TOKEN = "tenant-body-cap-token-2026"
+CLIENT_KEY = None
 
 failures = []
 
@@ -153,7 +155,7 @@ def chat_body(model="echo", pad=0):
 
 def proxied(body_bytes, timeout=30, token=None):
     return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions",
-                token=token or TENANT_TOKEN, host=DOMAIN, raw_body=body_bytes, timeout=timeout)
+                token=token or CLIENT_KEY, host=DOMAIN, raw_body=body_bytes, timeout=timeout)
 
 
 def raw_exchange(headers: str, body: bytes, tail_behavior: str, timeout=20):
@@ -223,7 +225,7 @@ def wait_healthy(budget=25.0):
 
 
 def seed():
-    global TENANT_TOKEN
+    global TENANT_TOKEN, CLIENT_KEY
     rows = [
         ("providers", {"id": "p1", "key": "p1", "name": "P",
                        "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -233,6 +235,7 @@ def seed():
         ("provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up",
                            "created_at": ""}),
         ("tenants", {"id": "t1", "name": "T", "domain": DOMAIN,
+                     "enabled": True,
                      # The TENANT API authenticates with a minted tenant access token, not
                      # with a client key; the old fixed token fixture is no longer supported.
                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
@@ -249,6 +252,8 @@ def seed():
     if st not in (200, 201):
         raise SystemExit(f"[body] CANNOT VERIFY: minting tenant token -> {st} {out[:140]}")
     TENANT_TOKEN = json.loads(out)["token"]
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain=DOMAIN, tenant_token=TENANT_TOKEN)["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
@@ -294,7 +299,7 @@ def main():
 
         # ---- B3: the TOTAL deadline on a client that sends half and stops -------
         headers = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {DOMAIN}\r\n"
-                   f"Authorization: Bearer {TENANT_TOKEN}\r\nContent-Type: application/json\r\n"
+                   f"Authorization: Bearer {CLIENT_KEY}\r\nContent-Type: application/json\r\n"
                    f"Content-Length: 100000\r\n\r\n")
         raw, elapsed = raw_exchange(headers, b'{"model":"echo","messages":' + b"x" * 900,
                                     "stall", timeout=BODY_TIMEOUT + 6)
@@ -309,7 +314,7 @@ def main():
         # ---- B4: a TRUNCATED body must not reach the provider -------------------
         mark = len(RECEIVED.snapshot())
         headers4 = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {DOMAIN}\r\n"
-                    f"Authorization: Bearer {TENANT_TOKEN}\r\nContent-Type: application/json\r\n"
+                    f"Authorization: Bearer {CLIENT_KEY}\r\nContent-Type: application/json\r\n"
                     f"Content-Length: 5000\r\n\r\n")
         raw4, elapsed4 = raw_exchange(headers4, b'{"model":"echo","messages":' + b"y" * 200,
                                       "truncate", timeout=15)
@@ -335,7 +340,7 @@ def main():
         mark_b = len(RECEIVED.snapshot())
         valid_prefix = chat_body()          # a complete, valid body …
         headers4b = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {DOMAIN}\r\n"
-                     f"Authorization: Bearer {TENANT_TOKEN}\r\nContent-Type: application/json\r\n"
+                     f"Authorization: Bearer {CLIENT_KEY}\r\nContent-Type: application/json\r\n"
                      f"Content-Length: {len(valid_prefix) + 4096}\r\n\r\n")
         raw4b, elapsed4b = raw_exchange(headers4b, valid_prefix, "truncate", timeout=15)
         line4b = raw4b.split(b"\r\n", 1)[0].decode(errors="replace")
@@ -350,7 +355,7 @@ def main():
 
         # ---- B5: the same deadline on a CHUNKED body ---------------------------
         headers5 = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {DOMAIN}\r\n"
-                    f"Authorization: Bearer {TENANT_TOKEN}\r\nContent-Type: application/json\r\n"
+                    f"Authorization: Bearer {CLIENT_KEY}\r\nContent-Type: application/json\r\n"
                     f"Transfer-Encoding: chunked\r\n\r\n")
         raw5, elapsed5 = raw_exchange(headers5, b"64\r\n" + b"z" * 100, "stall",
                                       timeout=BODY_TIMEOUT + 6)
@@ -373,7 +378,7 @@ def main():
         check("B6: the admin API's own 1 MiB cap answers `413 request_body_too_large`",
               st6 == 413 and "request_body_too_large" in out6, f"HTTP {st6} {out6[:90]}")
         big_tenant = json.dumps({"name": "x" * (2 * 1024 * 1024)}).encode()
-        st7, out7 = call("PUT", f"http://127.0.0.1:{DATA}/tenant/t1/api/v1/sub-tenants/s1",
+        st7, out7 = call("PUT", f"http://127.0.0.1:{DATA}/tenant/t1/api/v1/user-groups",
                          token=TENANT_TOKEN, host=DOMAIN, raw_body=big_tenant, timeout=30)
         announce("B7 a 2 MiB tenant-API body", f"HTTP {st7} {out7[:90]}")
         check("B7: the tenant API's cap answers `413 payload_too_large` — a DIFFERENT code from "

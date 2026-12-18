@@ -5,12 +5,15 @@
 //! consecutive-failure counters. It implements [`hydra_core::breaker::BreakerView`]
 //! so the pure router can call `dead_tier` without depending on `dashmap`.
 //!
-//! A background [`probe_task`] periodically revives dead providers by issuing a
-//! real HTTP `GET {endpoint}/v1/models`; only a connect-class error may use the
-//! bounded TCP fallback. Both are real I/O — never a mock of our own logic.
+//! A background [`probe_task`] periodically revives **host-dead** providers by
+//! issuing a real HTTP `GET {endpoint}/v1/models` (any status below 500 proves
+//! the host answers); only a connect-class non-timeout error may use the bounded
+//! TCP fallback. Both are real I/O — never a mock of our own logic. Pair scopes
+//! are never cleared by the probe: after a 30 s cool-down, one single-flight
+//! real-traffic canary per pair is dialled at the front of the failover order.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::DashSet;
@@ -45,6 +48,14 @@ pub struct CircuitBreaker {
     on_trip: Option<ClusterHook>,
     /// Optional hook fired when a provider is revived locally (vote withdraw).
     on_revive: Option<ClusterHook>,
+    /// When each pair entered the local dead-set (canary cool-down gate).
+    pair_trip_since: DashMap<(String, String), Instant>,
+    /// Last real-traffic canary attempt per pair (single-flight gate).
+    pair_last_canary: DashMap<(String, String), Instant>,
+    /// A dead pair is canary-eligible only after this long.
+    canary_cooldown: Duration,
+    /// At most one pair canary attempt per pair per interval.
+    canary_interval: Duration,
 }
 
 impl CircuitBreaker {
@@ -62,6 +73,58 @@ impl CircuitBreaker {
             threshold: cfg.threshold,
             on_trip: None,
             on_revive: None,
+            pair_trip_since: DashMap::new(),
+            pair_last_canary: DashMap::new(),
+            canary_cooldown: Duration::from_secs(30),
+            canary_interval: Duration::from_secs(10),
+        }
+    }
+
+    /// Override the pair-canary timing (tests / focused drills). Production
+    /// keeps the documented 30 s cool-down and 10 s single-flight interval.
+    #[must_use]
+    pub fn with_canary_tuning(mut self, cooldown: Duration, interval: Duration) -> Self {
+        self.canary_cooldown = cooldown;
+        self.canary_interval = interval;
+        self
+    }
+
+    /// Whether the HOST scope is dead (local or cluster) for `provider_id`.
+    #[must_use]
+    pub fn is_host_dead(&self, provider_id: &str) -> bool {
+        self.dead.contains(provider_id) || self.cluster_dead.contains(provider_id)
+    }
+
+    /// Try to take this request's single-flight pair-canary slot.
+    ///
+    /// A token is granted only after the pair has been dead for
+    /// `canary_cooldown`, and at most once per `canary_interval` per pair.
+    /// The read-modify-write happens inside one DashMap entry, so concurrent
+    /// requests cannot both take the slot.
+    #[must_use]
+    pub fn canary_take_pair(&self, provider_id: &str, model_key: &str) -> bool {
+        let key = (provider_id.to_string(), model_key.to_string());
+        let Some(since) = self.pair_trip_since.get(&key).map(|v| *v) else {
+            return false;
+        };
+        if since.elapsed() < self.canary_cooldown {
+            return false;
+        }
+        match self.pair_last_canary.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut e) => {
+                if e.get().elapsed() < self.canary_interval {
+                    false
+                } else {
+                    e.insert(Instant::now());
+                    crate::admin::metrics::record_canary_granted();
+                    true
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                e.insert(Instant::now());
+                crate::admin::metrics::record_canary_granted();
+                true
+            }
         }
     }
 
@@ -158,7 +221,7 @@ impl CircuitBreaker {
     pub fn on_pair_failure(&self, provider_id: &str, model_key: &str) {
         let key = (provider_id.to_string(), model_key.to_string());
         let count = {
-            let mut entry = self.pair_fails.entry(key).or_insert(0);
+            let mut entry = self.pair_fails.entry(key.clone()).or_insert(0);
             *entry += 1;
             *entry
         };
@@ -169,9 +232,15 @@ impl CircuitBreaker {
                 .or_default()
                 .insert(model_key.to_string());
             if newly {
+                self.pair_trip_since.insert(key.clone(), Instant::now());
                 crate::admin::metrics::record_breaker_pair_dead(provider_id, model_key, 1);
                 self.refresh_provider_gauges(provider_id);
                 crate::admin::metrics::record_breaker_transition(provider_id, "dead");
+                crate::admin::metrics::record_breaker_pair_transition(
+                    provider_id,
+                    model_key,
+                    "dead",
+                );
                 warn!(
                     provider = provider_id,
                     model = model_key,
@@ -195,16 +264,24 @@ impl CircuitBreaker {
     pub fn on_success_for(&self, provider_id: &str, model_key: &str) {
         self.fails.remove(provider_id);
         let was_local = self.dead.remove(provider_id).is_some();
-        self.pair_fails
-            .remove(&(provider_id.to_string(), model_key.to_string()));
+        let pair_key = (provider_id.to_string(), model_key.to_string());
+        self.pair_fails.remove(&pair_key);
         let pair_removed = self
             .pair_dead
             .get(provider_id)
             .is_some_and(|set| set.remove(model_key).is_some());
         if pair_removed {
             crate::admin::metrics::record_breaker_pair_dead(provider_id, model_key, 0);
+            crate::admin::metrics::record_breaker_pair_transition(provider_id, model_key, "alive");
+            self.pair_trip_since.remove(&pair_key);
+            self.pair_last_canary.remove(&pair_key);
         }
-        self.refresh_provider_gauges(provider_id);
+        // The aggregate gauge changes only when a host or pair scope actually
+        // left the dead-set. Refreshing on every successful response was hot-path
+        // metric churn and opened a lost-update window against other scopes.
+        if was_local || pair_removed {
+            self.refresh_provider_gauges(provider_id);
+        }
         if was_local {
             crate::admin::metrics::record_breaker_transition(provider_id, "alive");
             info!(
@@ -217,24 +294,18 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record a success for the whole provider (probe success / legacy): clears
-    /// the local host streak and every pair of this provider.
-    pub fn on_success(&self, provider_id: &str) {
+    /// Record a success for the whole provider (probe success): clears only the
+    /// LOCAL HOST scope. Pair scopes have their own model-level evidence and
+    /// must not be wiped by an unauthenticated `/v1/models` probe.
+    pub fn on_host_success(&self, provider_id: &str) {
         self.fails.remove(provider_id);
         let was_local = self.dead.remove(provider_id).is_some();
-        if let Some((_, set)) = self.pair_dead.remove(provider_id) {
-            for m in set.iter() {
-                crate::admin::metrics::record_breaker_pair_dead(provider_id, &m, 0);
-            }
-        }
-        self.pair_fails
-            .retain(|(p, _), _| p.as_str() != provider_id);
-        self.refresh_provider_gauges(provider_id);
         if was_local {
+            self.refresh_provider_gauges(provider_id);
             crate::admin::metrics::record_breaker_transition(provider_id, "alive");
             info!(
                 provider = provider_id,
-                "circuit breaker CLOSED (provider revived)"
+                "circuit breaker CLOSED (provider host revived)"
             );
             if let Some(hook) = &self.on_revive {
                 hook(provider_id);
@@ -242,11 +313,29 @@ impl CircuitBreaker {
         }
     }
 
+    /// Legacy alias for a whole-provider success. Kept host-only on purpose:
+    /// production probe code and older callers must never clear pair scopes.
+    pub fn on_success(&self, provider_id: &str) {
+        self.on_host_success(provider_id);
+    }
+
     /// Operator reset: clear local host dead, cluster dead, every pair and all
     /// counters. Fires the revive hook unconditionally (vote withdrawal is
     /// idempotent) so a cluster-only dead provider also withdraws this node's
     /// stale vote.
     pub fn force_revive(&self, provider_id: &str) -> ReviveOutcome {
+        self.revive_provider(provider_id, true)
+    }
+
+    /// Apply a cluster-wide admin reset locally: same clearing as
+    /// [`Self::force_revive`] but WITHOUT firing the revive hook (the sync
+    /// task already withdraws this node's vote directly to avoid recursive
+    /// heartbeats or duplicate hook work).
+    pub fn force_revive_local(&self, provider_id: &str) -> ReviveOutcome {
+        self.revive_provider(provider_id, false)
+    }
+
+    fn revive_provider(&self, provider_id: &str, fire_hook: bool) -> ReviveOutcome {
         let was_local_dead = self.dead.remove(provider_id).is_some();
         let was_cluster_dead = self.cluster_dead.remove(provider_id).is_some();
         let mut was_pair_dead = false;
@@ -254,17 +343,24 @@ impl CircuitBreaker {
             for m in set.iter() {
                 was_pair_dead = true;
                 crate::admin::metrics::record_breaker_pair_dead(provider_id, &m, 0);
+                crate::admin::metrics::record_breaker_pair_transition(provider_id, &m, "alive");
             }
         }
         self.fails.remove(provider_id);
         self.pair_fails
             .retain(|(p, _), _| p.as_str() != provider_id);
+        self.pair_trip_since
+            .retain(|(p, _), _| p.as_str() != provider_id);
+        self.pair_last_canary
+            .retain(|(p, _), _| p.as_str() != provider_id);
         self.refresh_provider_gauges(provider_id);
         if was_local_dead || was_cluster_dead || was_pair_dead {
             crate::admin::metrics::record_breaker_transition(provider_id, "alive");
         }
-        if let Some(hook) = &self.on_revive {
-            hook(provider_id);
+        if fire_hook {
+            if let Some(hook) = &self.on_revive {
+                hook(provider_id);
+            }
         }
         ReviveOutcome {
             was_local_dead,
@@ -413,8 +509,18 @@ impl CircuitBreaker {
             self.pair_fails.retain(|(p, m), _| {
                 live_provider_ids.contains(p) && pairs.contains(&(p.clone(), m.clone()))
             });
+            self.pair_trip_since.retain(|(p, m), _| {
+                live_provider_ids.contains(p) && pairs.contains(&(p.clone(), m.clone()))
+            });
+            self.pair_last_canary.retain(|(p, m), _| {
+                live_provider_ids.contains(p) && pairs.contains(&(p.clone(), m.clone()))
+            });
         } else {
             self.pair_fails
+                .retain(|(p, _), _| live_provider_ids.contains(p));
+            self.pair_trip_since
+                .retain(|(p, _), _| live_provider_ids.contains(p));
+            self.pair_last_canary
                 .retain(|(p, _), _| live_provider_ids.contains(p));
         }
         for p in touched {
@@ -437,13 +543,12 @@ impl BreakerView for CircuitBreaker {
 // Background probe task (design §8.4)
 // ---------------------------------------------------------------------------
 
-/// Spawn a background task that periodically probes dead providers and revives
-/// the ones that respond. Uses a real HTTP `GET {endpoint}/v1/models` with a
-/// short timeout, with a bounded plain TCP connect fallback only for a
-/// connect-class HTTP error (no reqwest at this layer would be ideal, but the proxy
-/// module already depends on reqwest via the `http-client` feature under
-/// `server`). The endpoint map is read from the snapshot each tick so reloads
-/// take effect without restarting the task.
+/// Spawn a background task that periodically probes **host-dead** providers and
+/// revives the host scope when one responds. Uses a real HTTP
+/// `GET {endpoint}/v1/models` with a short timeout, with a bounded plain TCP
+/// connect fallback only for a connect-class non-timeout HTTP error. The
+/// endpoint map is read from the snapshot each tick so reloads take effect
+/// without restarting the task. Pair scopes are intentionally untouched.
 ///
 /// Returns immediately; the task runs until the runtime shuts down.
 pub fn spawn_probe_task(
@@ -485,17 +590,20 @@ pub async fn probe_task(
 
     loop {
         ticker.tick().await;
-        let dead = breaker.dead_providers();
+        // Probes revive only the HOST scope. Pair-dead providers recover via a
+        // real-traffic pair canary; letting an unauthenticated /v1/models probe
+        // clear pairs made the pair breaker a ~10 s dampener.
+        let dead = breaker.host_dead_providers();
         if dead.is_empty() {
             continue;
         }
         let candidates = snapshot_provider();
         for (pid, endpoint) in candidates {
-            if !breaker.is_dead(&pid) {
+            if !breaker.is_host_dead(&pid) {
                 continue;
             }
             if probe_one(&client, &endpoint).await {
-                breaker.on_success(&pid);
+                breaker.on_host_success(&pid);
             }
         }
     }
@@ -687,7 +795,12 @@ mod tests {
 
     #[tokio::test]
     async fn probe_healthy_upstream_revives_but_5xx_does_not() {
-        for (status, expected) in [("200 OK", true), ("500 Internal Server Error", false)] {
+        for (status, expected) in [
+            ("200 OK", true),
+            ("401 Unauthorized", true),
+            ("404 Not Found", true),
+            ("500 Internal Server Error", false),
+        ] {
             let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
                 return;
             };
@@ -773,5 +886,68 @@ mod tests {
             crate::admin::metrics::breaker_dead_value("p_gauge_cluster"),
             0
         );
+    }
+
+    #[test]
+    fn host_success_revives_host_only_and_preserves_pairs() {
+        let b = CircuitBreaker::new(BreakerConfig::new(1));
+        b.on_failure("p1");
+        b.on_pair_failure("p1", "m1");
+        assert_eq!(b.dead_tier("p1", "m1"), Some(DeadTier::Host));
+        b.on_host_success("p1");
+        assert_eq!(b.dead_tier("p1", "m1"), Some(DeadTier::Pair));
+
+        // The legacy alias is host-only too: an unauthenticated probe must
+        // never wipe pair state.
+        b.on_failure("p1");
+        b.on_success("p1");
+        assert_eq!(b.dead_tier("p1", "m1"), Some(DeadTier::Pair));
+    }
+
+    #[test]
+    fn pair_canary_requires_cooldown_and_is_single_flight() {
+        let b = CircuitBreaker::new(BreakerConfig::new(1))
+            .with_canary_tuning(Duration::from_millis(30), Duration::from_millis(60));
+        b.on_pair_failure("p1", "m1");
+        assert!(!b.canary_take_pair("p1", "m1"), "cool-down not reached");
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(b.canary_take_pair("p1", "m1"), "one token after cool-down");
+        assert!(
+            !b.canary_take_pair("p1", "m1"),
+            "second request inside interval gets no token"
+        );
+        std::thread::sleep(Duration::from_millis(70));
+        assert!(
+            b.canary_take_pair("p1", "m1"),
+            "interval elapsed ⇒ next canary"
+        );
+    }
+
+    #[test]
+    fn pair_success_revives_only_that_pair_and_clears_its_timings() {
+        let b = CircuitBreaker::new(BreakerConfig::new(1))
+            .with_canary_tuning(Duration::ZERO, Duration::ZERO);
+        b.on_pair_failure("p1", "m1");
+        b.on_pair_failure("p1", "m2");
+        b.on_success_for("p1", "m1");
+        assert_eq!(b.dead_tier("p1", "m1"), None);
+        assert_eq!(b.dead_tier("p1", "m2"), Some(DeadTier::Pair));
+        assert!(
+            !b.canary_take_pair("p1", "m1"),
+            "revived pair is no longer canary-eligible"
+        );
+        assert!(b.canary_take_pair("p1", "m2"), "sibling keeps its own slot");
+    }
+
+    #[test]
+    fn force_revive_clears_canary_and_trip_timings() {
+        let b = CircuitBreaker::new(BreakerConfig::new(1))
+            .with_canary_tuning(Duration::ZERO, Duration::ZERO);
+        b.on_pair_failure("p1", "m1");
+        assert!(b.canary_take_pair("p1", "m1"));
+        let out = b.force_revive_local("p1");
+        assert!(out.was_pair_dead);
+        assert!(!b.canary_take_pair("p1", "m1"));
+        assert_eq!(b.dead_tier("p1", "m1"), None);
     }
 }

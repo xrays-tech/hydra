@@ -38,6 +38,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # integration/ -> repo root
@@ -46,6 +47,7 @@ BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra")
 ADMIN, DATA = 18680, 18681
 UPSTREAM = 18699
 TOKEN = "hydra-admission-admin-2026"
+CLIENT_KEY = None
 UPSTREAM_DELAY = 1.2          # seconds — long enough to fill the queue deterministically
 
 failures = []
@@ -57,11 +59,13 @@ def check(label, ok, detail=""):
         failures.append(label)
 
 
-def call(method, url, token=None, body=None, timeout=30):
+def call(method, url, token=None, body=None, timeout=30, host=None):
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if host:
+        headers["Host"] = host
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -70,6 +74,10 @@ def call(method, url, token=None, body=None, timeout=30):
         return e.code, dict(e.headers), e.read().decode(errors="replace")
     except Exception as e:
         return 0, {}, str(e)
+
+
+def admin(method, path, body=None):
+    return call(method, f"http://127.0.0.1:{ADMIN}/api/v1{path}", token=TOKEN, body=body)
 
 
 class SlowUpstream(BaseHTTPRequestHandler):
@@ -111,6 +119,7 @@ def start_hydra():
         "HYDRA_LISTEN": f"127.0.0.1:{DATA}",
         "HYDRA_DB_URL": env_db_url("adm.db"),
         "HYDRA_ENCRYPTION_KEY": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+        "NO_COLOR": "1",      # Q4 asserts on plain log text, not ANSI-coloured text
         "RUST_LOG": "info",   # INFO shows the hot-reload resize line (Q4 asserts it)
     })
     log = open(os.path.join(DIR, "hydra.log"), "w")
@@ -127,6 +136,7 @@ def wait_healthy(budget=25.0):
 
 
 def seed(provider_limits):
+    global CLIENT_KEY
     """Tenant + provider + model + key + links; `provider_limits` sets the cap fields."""
     body = {"id": "p1", "key": "p1", "name": "P", "endpoint": f"http://127.0.0.1:{UPSTREAM}",
             "weight": 1, "created_at": "", "updated_at": ""}
@@ -137,6 +147,7 @@ def seed(provider_limits):
                              "status": 1, "created_at": "", "updated_at": ""}),
         ("provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up", "created_at": ""}),
         ("tenants", {"id": "t1", "name": "T", "domain": "load.local",
+                     "enabled": True,
                      # the /auth path is what makes the mock answer a verdict instead of
                      # a (slow) chat completion
                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
@@ -148,6 +159,8 @@ def seed(provider_limits):
         st, _, out = call("POST", f"http://127.0.0.1:{ADMIN}/api/v1/{path}", token=TOKEN, body=payload)
         if st not in (200, 201):
             raise SystemExit(f"[admission] CANNOT VERIFY: seeding {path} -> {st} {out[:120]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain="load.local")["client_key"]
     call("POST", f"http://127.0.0.1:{ADMIN}/api/v1/reload", token=TOKEN, body={})
     time.sleep(0.3)
 
@@ -165,7 +178,7 @@ def proxied():
         f"http://127.0.0.1:{DATA}/v1/chat/completions",
         data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json", "Host": "load.local",
-                 "Authorization": "Bearer sk-tenant-1"})
+                 "Authorization": f"Bearer {CLIENT_KEY}"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, dict(r.headers), r.read().decode(errors="replace")

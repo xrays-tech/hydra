@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url, run_sql
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,6 +43,7 @@ DIR = os.path.join(ROOT, ".acceptance", "snapshot-stale-test")
 BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra"))
 ADMIN, DATA, UPSTREAM = 18710, 18711, 18719
 TOKEN = "hydra-stale-admin-2026"
+CLIENT_KEY = None
 DOMAIN = "stale.local"
 
 failures = []
@@ -133,7 +135,7 @@ def admin(method, path, body=None):
 
 
 def proxied():
-    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token="sk-tenant-1",
+    return call("POST", f"http://127.0.0.1:{DATA}/v1/chat/completions", token=CLIENT_KEY,
                 host=DOMAIN,
                 body={"model": "echo", "messages": [{"role": "user", "content": "hi"}]})
 
@@ -172,6 +174,7 @@ def stop(proc):
 
 
 def seed():
+    global CLIENT_KEY
     rows = [
         ("providers", {"id": "p1", "key": "p1", "name": "P",
                        "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
@@ -180,7 +183,8 @@ def seed():
                              "status": 1, "created_at": "", "updated_at": ""}),
         ("provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up", "created_at": ""}),
         ("tenants", {"id": "t1", "name": "T", "domain": DOMAIN,
-                     "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
+                     "enabled": True, "cert_key": None, "cert_file": None,
+                     "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                               "created_at": "", "updated_at": ""}),
         ("tenant-models", {"id": "tm1", "tenant_id": "t1", "model_key": "echo",
@@ -190,6 +194,8 @@ def seed():
         st, out = admin("POST", f"/{path}", body)
         if st not in (200, 201):
             raise SystemExit(f"[stale] CANNOT VERIFY: seeding {path} -> {st} {out[:140]}")
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain=DOMAIN)["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 
@@ -249,7 +255,7 @@ def main():
         # would refuse this row); writing it DIRECTLY is what a restore/hand-edited database gives.
         sql("INSERT INTO provider (id, provider_code, name, endpoint, weight) "
             "VALUES ('p-bad','p-bad','BAD','api.openai.com',1)")
-        st1, out1 = admin("POST", "/reload", {})
+        st1, out1 = admin("POST", "/reload?force=1", {})
         gauge1 = stale_gauge()
         log = open(os.path.join(DIR, "stale.log"), errors="replace").read()
         announce("S1 after the failing reload",
@@ -271,7 +277,7 @@ def main():
 
         # The trap: a later write succeeds and has no runtime effect.
         st2, out2 = admin("PUT", "/tenants/t1", {
-            "id": "t1", "name": "T", "domain": DOMAIN,
+            "id": "t1", "name": "T", "domain": DOMAIN, "enabled": False,
             "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""})
         time.sleep(0.4)
         st_after, body_after = proxied()
@@ -300,7 +306,7 @@ def main():
 
         # ---- S2: recovery -----------------------------------------------------
         sql("DELETE FROM provider WHERE id = 'p-bad'")
-        st3, out3 = admin("POST", "/reload", {})
+        st3, out3 = admin("POST", "/reload?force=1", {})
         gauge3 = stale_gauge()
         time.sleep(0.4)
         st_final, body_final = proxied()

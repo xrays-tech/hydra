@@ -27,7 +27,9 @@
 //! | `hydra_invalidation_consumer_stalled_seconds` | gauge | node | `cluster::events` consumer (**the alerting signal**) |
 //! | `hydra_breaker_dead` | gauge | provider | aggregate host-or-pair dead |
 //! | `hydra_breaker_pair_dead` | gauge | provider, model | `(provider, model)` pair dead |
-//! | `hydra_breaker_state_transitions_total` | counter | provider, to | breaker `on_failure`/`on_success` |
+//! | `hydra_breaker_state_transitions_total` | counter | provider, to | aggregate breaker `on_failure`/`on_success` |
+//! | `hydra_breaker_pair_state_transitions_total` | counter | provider, model, to | pair trip/revive (dead/alive) |
+//! | `hydra_canary_attempts_total` | counter | outcome | real-traffic pair canary grants (outcome=granted) |
 //! | `hydra_limit_rejected_total` | counter | tenant, role, dim | proxy `request_filter` (429). **`dim` is `count` or `tokens`** (measured 2026-09-30: the plural is the real value, so a rule written on `dim="token"` would never fire) |
 //! | `hydra_sni_host_mismatch_total` | counter | — | `tls::note_sni_host_mismatch` (W4b) |
 //! | `hydra_route_errors_total` | counter | tenant, reason | proxy `request_filter` (route err) |
@@ -138,6 +140,8 @@ struct Metrics {
     breaker_dead: IntGaugeVec,
     breaker_pair_dead: IntGaugeVec,
     breaker_transitions: IntCounterVec,
+    breaker_pair_transitions: IntCounterVec,
+    canary_attempts: IntCounterVec,
     limit_rejected: IntCounterVec,
     route_errors: IntCounterVec,
     /// Time To First Token (request start → first response chunk).
@@ -416,6 +420,18 @@ fn metrics() -> Option<&'static Metrics> {
                 "hydra_breaker_state_transitions_total",
                 "Breaker state transitions",
                 &["provider", "to"]
+            )
+            .ok()?,
+            breaker_pair_transitions: register_int_counter_vec!(
+                "hydra_breaker_pair_state_transitions_total",
+                "Breaker pair state transitions",
+                &["provider", "model", "to"]
+            )
+            .ok()?,
+            canary_attempts: register_int_counter_vec!(
+                "hydra_canary_attempts_total",
+                "Real-traffic breaker canary attempts",
+                &["outcome"]
             )
             .ok()?,
             limit_rejected: register_int_counter_vec!(
@@ -1129,6 +1145,23 @@ pub fn record_breaker_transition(provider: &str, to: &str) {
         m.breaker_transitions
             .with_label_values(&[provider, to])
             .inc();
+    }
+}
+
+/// Increment a pair-scope transition (`to` = "dead" | "alive"). This makes
+/// pair flap explicit without overloading the aggregate provider counter.
+pub fn record_breaker_pair_transition(provider: &str, model: &str, to: &str) {
+    if let Some(m) = metrics() {
+        m.breaker_pair_transitions
+            .with_label_values(&[provider, model, to])
+            .inc();
+    }
+}
+
+/// One real-traffic canary slot was granted.
+pub fn record_canary_granted() {
+    if let Some(m) = metrics() {
+        m.canary_attempts.with_label_values(&["granted"]).inc();
     }
 }
 

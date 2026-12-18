@@ -19,8 +19,10 @@
 //! ## Usage candidates
 //! A payload may echo the whole request, so every brace-matched object following
 //! a `"usage"` key is offered to the active schema. An object carrying none of
-//! the recognised fields is a heterogeneous decoy and is ignored; accepted
-//! fields keep the provider-neutral last-wins-`Some` semantics.
+//! the recognised fields is a heterogeneous decoy and is ignored. For
+//! OpenAI/Generic, gate 2 rejects a thinner later candidate (a lower count of
+//! present non-zero fields than the best accepted candidate); Anthropic stays
+//! per-field last-wins because its usage fields are cumulative.
 
 use std::borrow::Cow;
 
@@ -66,6 +68,10 @@ pub struct UsageScanner {
     tail: Vec<u8>,
     usage: Usage,
     seen_any: bool,
+    /// Highest plausibility score accepted so far (OpenAI/Generic gate 2).
+    /// Monotone across the whole response, so a thinner late decoy cannot steal
+    /// or zero-out an accepted value (including across chunks/events).
+    best_score: u8,
     /// Anthropic per-field last-wins inputs, kept so `tokens_in` can be the
     /// official total input: uncached input + cache read + cache creation
     /// (audit H8). `Usage` has no separate cache-creation field.
@@ -82,6 +88,7 @@ impl UsageScanner {
             tail: Vec::new(),
             usage: Usage::default(),
             seen_any: false,
+            best_score: 0,
             anthropic_input_tokens: None,
             anthropic_cache_read: None,
             anthropic_cache_creation: None,
@@ -227,6 +234,10 @@ impl UsageScanner {
                 .as_ref()
                 .and_then(|d| d.cached_tokens)
                 .is_some()
+            || u.input_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .is_some()
             || u.cached_tokens.is_some()
             || u.cache_read_input_tokens.is_some();
         if !has_key {
@@ -237,19 +248,26 @@ impl UsageScanner {
         let cached = u
             .prompt_tokens_details
             .and_then(|d| d.cached_tokens)
+            .or_else(|| u.input_tokens_details.and_then(|d| d.cached_tokens))
             .or(u.cached_tokens)
             .or(u.cache_read_input_tokens);
-        // Last-wins-`Some` per field: a later object that omits a field never
-        // erases the value an earlier object carried.
-        if let Some(v) = tokens_in {
-            self.usage.tokens_in = Some(v);
+        // Gate 2 — plausibility score: present AND non-zero values only. A
+        // zero-valued decoy cannot raise the bar for the real object, and a
+        // thinner later decoy cannot steal an accepted value. The score is
+        // monotone across the whole request (including later chunks/events).
+        let score = [tokens_in, tokens_out, cached]
+            .iter()
+            .filter(|v| matches!(v, Some(n) if *n != 0))
+            .count() as u8;
+        if score < self.best_score {
+            return false;
         }
-        if let Some(v) = tokens_out {
-            self.usage.tokens_out = Some(v);
-        }
-        if let Some(v) = cached {
-            self.usage.cache_hit_tokens = Some(v);
-        }
+        self.best_score = self.best_score.max(score);
+        // Per-field last-wins `Some` (with zero suppression): a later accepted
+        // object updates what it carries and leaves omitted/zero fields alone.
+        write_field(&mut self.usage.tokens_in, tokens_in);
+        write_field(&mut self.usage.tokens_out, tokens_out);
+        write_field(&mut self.usage.cache_hit_tokens, cached);
         self.seen_any = true;
         true
     }
@@ -325,11 +343,20 @@ impl UsageScanner {
         // the old `ends_with("\n")` early return dropped the continuation.
         if let Some(k) = last_key {
             if brace_match_from(buf, k).is_none() {
-                // Retain from the line-start `data:` before the key (the whole
-                // event payload is needed to reassemble multi-line data), or
-                // from the key itself for non-SSE pretty JSON.
-                let start = rfind_data_line(buf, k).unwrap_or(k);
-                self.push_tail(buf.get(start..).unwrap_or_default());
+                // Layered retention: prefer the line-start `data:` before the
+                // key when the whole event fits the cap (preserves pretty
+                // multi-line SSE framing); when a huge echoed prefix pushed the
+                // event over the cap, retain only from the `"usage"` key and
+                // re-frame the continuation as SSE data lines. That keeps the
+                // small usage object while discarding the >64 KiB echo.
+                if let Some(start) = rfind_data_line(buf, k)
+                    .filter(|start| buf.len().saturating_sub(*start) <= MAX_TAIL_BYTES)
+                {
+                    self.push_tail(buf.get(start..).unwrap_or_default());
+                } else {
+                    let frag = usage_continuation_fragment(buf, k);
+                    self.push_tail(&frag);
+                }
                 return;
             }
         }
@@ -372,6 +399,54 @@ fn rfind_data_line(buf: &[u8], before: usize) -> Option<usize> {
         end = rel;
     }
     None
+}
+
+/// Re-frame the suffix starting at the last `"usage"` key as synthetic SSE
+/// `data:` lines. Used only when the event's original `data:` line is farther
+/// back than `MAX_TAIL_BYTES` (a huge echoed prefix); keeping the small usage
+/// suffix bounded is what lets the 64 KiB cap survive a >64 KiB event. Non-SSE
+/// JSON is still valid JSON inside the synthetic payload, and pretty multi-line
+/// SSE has its continuation `data:` prefixes stripped and re-added exactly once.
+fn usage_continuation_fragment(buf: &[u8], key_pos: usize) -> Vec<u8> {
+    let rest = buf.get(key_pos..).unwrap_or_default();
+    // Does the remainder contain SSE-framed continuation lines (every line
+    // carrying its own `data:` prefix)? If not, this is raw pretty JSON / a
+    // single-line object, so keep it raw and let the non-SSE fallback parse it.
+    // Re-framing raw newlines into synthetic `data:` lines would leave those
+    // prefixes in the raw fallback buffer and make the continuation invalid JSON.
+    let first_end = memchr(b'\n', rest).map_or(rest.len(), |rel| rel + 1);
+    let has_framed_tail = rest.get(first_end..).is_some_and(|tail| {
+        tail.split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .any(|line| line.strip_prefix(b"data:").is_some())
+    });
+    if !has_framed_tail {
+        return rest.to_vec();
+    }
+    let mut out = Vec::with_capacity(rest.len() + 16);
+    let mut pos = key_pos;
+    let mut first = true;
+    while pos < buf.len() {
+        let line_end = memchr(b'\n', &buf[pos..])
+            .map(|r| pos + r)
+            .unwrap_or(buf.len());
+        let mut line = buf.get(pos..line_end).unwrap_or_default();
+        if !first {
+            if let Some(rest) = line.strip_prefix(b"data:") {
+                line = rest.strip_prefix(b" ").unwrap_or(rest);
+            }
+        }
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line);
+        if line_end < buf.len() {
+            out.push(b'\n');
+            pos = line_end + 1;
+        } else {
+            pos = buf.len();
+        }
+        first = false;
+    }
+    out
 }
 
 /// True iff `buf` contains a **complete** (newline-terminated) SSE line whose
@@ -427,7 +502,7 @@ fn flush_sse_event<'a>(lines: &mut Vec<&'a [u8]>, out: &mut Vec<Cow<'a, [u8]>>) 
 ///
 /// The common single-line `data:` event is borrowed from `buf` (no copy); only
 /// a multi-line event is joined into an owned buffer (M-2). This matters for
-/// large echoed Responses events where the tail can be up to 32 MiB.
+/// large echoed Responses events where the tail is capped at 64 KiB.
 fn sse_event_payloads(buf: &[u8]) -> Vec<Cow<'_, [u8]>> {
     let mut out: Vec<Cow<'_, [u8]>> = Vec::new();
     let mut lines: Vec<&[u8]> = Vec::new();
@@ -455,6 +530,14 @@ fn sse_event_payloads(buf: &[u8]) -> Vec<Cow<'_, [u8]>> {
 
 /// Write one neutral field: a candidate's `Some(0)` never clobbers an existing
 /// non-zero value (fix-plan §3 C5), and `None` never writes.
+fn write_field(slot: &mut Option<u64>, value: Option<u64>) {
+    match value {
+        Some(0) if matches!(slot, Some(n) if *n != 0) => {}
+        Some(n) => *slot = Some(n),
+        None => {}
+    }
+}
+
 /// Advance `idx` past any ASCII whitespace, clamped to `buf.len()`.
 fn skip_ws(buf: &[u8], mut idx: usize) -> usize {
     while idx < buf.len() && buf[idx].is_ascii_whitespace() {
@@ -553,6 +636,10 @@ struct OpenAiUsageFields {
     /// `#[serde(default)]` so its absence does not fail deserialisation.
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    /// OpenAI Responses prompt-cache breakdown
+    /// (`usage.input_tokens_details.cached_tokens`).
+    #[serde(default)]
+    input_tokens_details: Option<InputTokensDetails>,
     /// Generic-provider fallback: a top-level `cached_tokens` (some
     /// OpenAI-compatible gateways surface it outside the details sub-object).
     #[serde(default)]
@@ -568,6 +655,14 @@ struct OpenAiUsageFields {
 /// via the `Option` on the parent.
 #[derive(Deserialize, Default)]
 struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+/// OpenAI Responses `usage.input_tokens_details` — only `cached_tokens` is
+/// meaningful for Hydra's neutral usage.
+#[derive(Deserialize, Default)]
+struct InputTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u64>,
 }

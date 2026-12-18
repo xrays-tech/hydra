@@ -40,6 +40,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _mock_clickhouse import MockClickHouse
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,7 +48,7 @@ DIR = os.path.join(ROOT, ".acceptance", "streaming-path-test")
 BIN = os.environ.get("HYDRA_BIN", os.path.join(ROOT, "target", "debug", "hydra"))
 ADMIN, DATA, UPSTREAM = 18810, 18811, 18819
 TOKEN = "hydra-streaming-admin-2026"
-CLIENT_KEY = "sk-tenant-1"
+CLIENT_KEY = None
 IDLE_SECS = 2          # HYDRA_UPSTREAM_STREAM_IDLE_TIMEOUT_SECS for this drill
 CHUNK_PAUSE = 0.5      # S1: long enough that buffering is unmistakable
 
@@ -179,11 +180,13 @@ def read_stream_with_times(timeout=25.0):
     return status, headers, rest, deltas, spans, eof_at
 
 
-def call(method, url, token=None, body=None, timeout=15):
+def call(method, url, token=None, body=None, timeout=15, host=None):
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if host:
+        headers["Host"] = host
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -244,6 +247,7 @@ def stop(proc):
 
 
 def seed():
+    global CLIENT_KEY
     admin("POST", "/providers", {"id": "p1", "key": "p1", "name": "P",
                                  "endpoint": f"http://127.0.0.1:{UPSTREAM}", "weight": 1,
                                  "created_at": "", "updated_at": ""})
@@ -253,12 +257,14 @@ def seed():
     admin("POST", "/provider-keys", {"id": "pk1", "provider_id": "p1", "api_key": "sk-up",
                                      "created_at": ""})
     admin("POST", "/tenants", {"id": "t1", "name": "T", "domain": "stream.local",
-                               "cert_key": None, "cert_file": None,
+                               "enabled": True, "cert_key": None, "cert_file": None,
                                "created_at": "", "updated_at": ""})
     admin("POST", "/tenant-providers", {"id": "tp1", "tenant_id": "t1", "provider_id": "p1",
                                         "created_at": "", "updated_at": ""})
     admin("POST", "/tenant-models", {"id": "tm1", "tenant_id": "t1", "model_key": "echo",
                                      "created_at": "", "updated_at": ""})
+    CLIENT_KEY = seed_tenant_access(admin, call, data_url=DATA, tenant_id="t1",
+                                    domain="stream.local")["client_key"]
     admin("POST", "/reload", {})
     time.sleep(0.3)
 

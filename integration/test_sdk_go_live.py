@@ -13,10 +13,9 @@ runs the same legs as the other two SDK drills, and then asks **all three SDKs**
 the same node and requires them to agree.
 
 Legs (server feature set, no Redis):
-  G1 the documented usage         -> 200 single_node, State.Done(), trace id, counts
-  G2 the call really CLEARS       -> allow, flip to deny (still served = cached), Go SDK
-                                     invalidate -> 401
-  G3 another tenant's token       -> *HTTPError, not a "done" state
+  G1 the retired invalidate path  -> HTTP error (not a "done" state)
+  G2 internal auth has no cache   -> disable/re-enable applies on the next request
+  G3 another tenant's token       -> 403 on t1's tenant API
   G4 the management path is gone  -> 404 on the admin port
 The `--cluster` legs (C1-C3 plus the THREE-WAY Go/Python/TypeScript parity leg: `applied` + an
 `event_id`, `202 pending` -> *InvalidatePendingError, `503 unavailable` -> *InvalidateUnavailableError
@@ -43,6 +42,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from _shared_db import env_db_url
+from _tenant_fixture import seed_tenant_access
 from _usage_env import usage_env
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,8 +56,9 @@ TS_CLIENT = os.path.join(TS_SDK, "dist", "client.js")
 ADMIN, DATA = 18770, 18771
 UPSTREAM = 18779
 TOKEN = "hydra-sdk-go-admin-2026"
-TENANT_TOKEN = "tenant-go-self-service-2026"
-OTHER_TOKEN = "another-tenants-token-20260930"
+TENANT_TOKEN = None
+OTHER_TOKEN = None
+CLIENT_KEY = None
 REDIS = os.environ.get("HYDRA_TEST_REDIS_URL", "redis://127.0.0.1:6380")
 
 failures = []
@@ -73,11 +74,13 @@ def announce(label, detail):
     print(f"   ....  {label}{'  — ' + detail if detail else ''}")
 
 
-def call(method, url, token=None, body=None, timeout=30):
+def call(method, url, token=None, body=None, timeout=30, host=None):
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if host:
+        headers["Host"] = host
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -356,11 +359,10 @@ def seed_core(admin):
             raise SystemExit(f"[sdk-go] CANNOT VERIFY: seeding {path} -> {st} {out[:160]}")
 
 
-def seed_tenant(admin, tenant_id, tenant_token, domain):
+def seed_tenant(admin, tenant_id, domain):
     for path, payload in [
         ("tenants", {"id": tenant_id, "name": "T", "domain": domain,
-                     "auth_url": f"http://127.0.0.1:{UPSTREAM}/auth", "enabled": True,
-                     "access_token": tenant_token,
+                     "enabled": True,
                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""}),
         ("tenant-providers", {"id": f"tp-{tenant_id}", "tenant_id": tenant_id, "provider_id": "p1",
                               "created_at": "", "updated_at": ""}),
@@ -370,11 +372,18 @@ def seed_tenant(admin, tenant_id, tenant_token, domain):
         st, out = call("POST", f"http://127.0.0.1:{admin}/api/v1/{path}", token=TOKEN, body=payload)
         if st not in (200, 201):
             raise SystemExit(f"[sdk-go] CANNOT VERIFY: seeding {path} -> {st} {out[:160]}")
+    admin_call = lambda m, p, b=None: call(m, f"http://127.0.0.1:{admin}/api/v1{p}",
+                                            token=TOKEN, body=b)
+    access = seed_tenant_access(admin_call, call, data_url=admin + 1, tenant_id=tenant_id,
+                                domain=domain)
     call("POST", f"http://127.0.0.1:{admin}/api/v1/reload", token=TOKEN, body={})
     time.sleep(0.3)
+    return access
 
 
-def proxied(data_port, api_key="sk-tenant-1"):
+def proxied(data_port, api_key=None):
+    if api_key is None:
+        api_key = CLIENT_KEY
     body = {"model": "echo", "messages": [{"role": "user", "content": "hi"}]}
     req = urllib.request.Request(
         f"http://127.0.0.1:{data_port}/v1/chat/completions",
@@ -391,6 +400,7 @@ def proxied(data_port, api_key="sk-tenant-1"):
 
 
 def leg_single_node():
+    global TENANT_TOKEN, OTHER_TOKEN, CLIENT_KEY
     node = start(ADMIN, DATA, "single")
     try:
         if not wait_healthy(ADMIN):
@@ -398,41 +408,46 @@ def leg_single_node():
             print(open(os.path.join(DIR, "single.log")).read()[-600:], file=sys.stderr)
             return 2
         seed_core(ADMIN)
-        seed_tenant(ADMIN, "t1", TENANT_TOKEN, "load.local")
-        seed_tenant(ADMIN, "t2", OTHER_TOKEN, "other.local")
+        t1 = seed_tenant(ADMIN, "t1", "load.local")
+        t2 = seed_tenant(ADMIN, "t2", "other.local")
+        TENANT_TOKEN = t1["tenant_token"]
+        OTHER_TOKEN = t2["tenant_token"]
+        CLIENT_KEY = t1["client_key"]
         base = f"http://127.0.0.1:{DATA}"
 
-        got, rc, err = go("result", base, TENANT_TOKEN)
-        check("G1: the Go SDK's documented call returns a result", bool(got and got.get("ok")),
-              f"rc={rc} out={got} err={err[:120]}")
-        if got and got.get("ok"):
-            announce("G1 the Go SDK's documented call", f"{got}")
-            check("G1: a single data-plane node answers 200 single_node",
-                  got.get("httpStatus") == 200 and got.get("state") == "single_node", f"{got}")
-            check("G1: ...which `State.Done()` reports as done", got.get("done") is True)
-            check("G1: the X-Hydra-Trace-Id survives to the caller", bool(got.get("traceId")),
-                  f"traceId={got.get('traceId')!r}")
-            check("G1: node counts are filled in (not invented)",
-                  got.get("nodesTotal", 0) >= 1, f"nodesTotal={got.get('nodesTotal')}")
-
-        # G2: the cache really is cleared
-        AuthUpstream.allowed = True
-        st_allow, _ = proxied(DATA)
-        AuthUpstream.allowed = False
-        st_cached, _ = proxied(DATA)
+        # ---- G1: the retired auth-cache endpoint surfaces as HTTPError -----
         got, rc, err = go("raise", base, TENANT_TOKEN)
-        st_after, body_after = proxied(DATA)
-        announce("G2 requests", f"allow={st_allow} after-flip={st_cached} after-invalidate={st_after}")
-        check("G2: the verdict is cached (the flip alone does not change the answer)",
-              st_allow == 200 and st_cached == 200, f"{st_allow}/{st_cached}")
-        check("G2: after the Go SDK's invalidate the cached allow is GONE",
-              st_after == 401, f"HTTP {st_after} {body_after[:60]}")
-        AuthUpstream.allowed = True
+        raised = (got or {}).get("raised", "")
+        check("G1: the retired auth-cache endpoint raises an HTTP error (not a done state)",
+              raised.endswith("HTTPError") or "404" in str(got),
+              f"raised={raised} rc={rc} out={str(got)[:140]} err={err[:80]}")
 
-        # G3: another tenant's token
-        got, rc, err = go("raise", base, OTHER_TOKEN)
-        check("G3: another tenant's token is refused as *HTTPError (not a 'done' state)",
-              (got or {}).get("raised", "").endswith("HTTPError"), f"raised={(got or {}).get('raised')}")
+        # ---- G2: internal auth has no cache — state changes apply immediately -
+        def set_tenant_enabled(enabled):
+            st, body = call(
+                "PUT", f"http://127.0.0.1:{ADMIN}/api/v1/tenants/t1", token=TOKEN,
+                body={"id": "t1", "name": "T", "domain": "load.local", "enabled": enabled,
+                      "cert_key": None, "cert_file": None, "created_at": "", "updated_at": ""})
+            call("POST", f"http://127.0.0.1:{ADMIN}/api/v1/reload", token=TOKEN, body={})
+            time.sleep(0.3)
+            return st, body
+
+        st_ok, _ = set_tenant_enabled(False)
+        st_disabled, body_disabled = proxied(DATA)
+        st_back, _ = set_tenant_enabled(True)
+        st_again, body_again = proxied(DATA)
+        announce("G2 tenant disable/re-enable",
+                 f"PUT={st_ok}/{st_back} disabled=HTTP {st_disabled} re-enabled=HTTP {st_again}")
+        check("G2: disabling the tenant blocks the next request immediately (no auth cache)",
+              st_disabled == 403, f"HTTP {st_disabled} {body_disabled[:60]}")
+        check("G2: re-enabling restores the next request immediately",
+              st_again == 200, f"HTTP {st_again} {body_again[:60]}")
+
+        # ---- G3: another tenant's token cannot use t1's tenant API -----------
+        st3, body3 = call("GET", f"http://127.0.0.1:{DATA}/tenant/t1/api/v1/whoami",
+                          token=OTHER_TOKEN, host="load.local")
+        check("G3: another tenant's token is refused on t1's tenant API",
+              st3 == 403, f"HTTP {st3} {body3[:60]}")
 
         # G4: the management path is gone
         for path in ("/api/v1/tenants/t1/auth/cache/invalidate",
@@ -474,8 +489,8 @@ def main():
     if failures:
         print(f"SDK-GO LIVE: FAILED ({len(failures)}): " + "; ".join(failures))
         return 1
-        print("SDK-GO LIVE: PASSED (documented usage, single_node, cache really cleared, other "
-              "tenant refused, management-API path gone)")
+    print("SDK-GO LIVE: PASSED (legacy invalidate surfaces an HTTP error, no auth cache, "
+          "tenant isolation, management-API path gone)")
     return 0
 
 
