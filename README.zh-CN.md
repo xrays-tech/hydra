@@ -45,7 +45,7 @@ Agent ──► Pingora ──► [解析租户 → 内部 API-key 鉴权 → �
 - **Global Role 调度**：a `global_role` table keyed on `(tenant, user_group, user, api_key, model)`（each dim `*` = any）→ provider set.matched rules' providers are **unioned**（dedup,ordered by `provider_id` ascending）and always intersected with the providers that actually serve that model;wildcard-tenant roles still intersect `tenant_providers`(fail-closed).no session header → weighted SWRR（平滑加权轮询）;with one → session-sticky weighted rendezvous（`HYDRA_SESSION_AFFINITY`,default on).no match → today's `tenant_providers ∩ models_by_key` behavior.
 - **故障转移 + 熔断**：failover 循环依次尝试每个候选供应商；连续失败触发 dead-set，后台探活恢复。全 body 重放 O(1)。
 - **限流**：内存滑动窗口（请求数 + token），按角色，m/h/d 窗口。
-- **用量记录**：可插拔 Sink（**`HYDRA_USAGE_SINK` 必填、无默认**：`clickhouse` 共享存储 或 `none` 显式不计量；旧 SQLite sink 已于 2026-10-07 退役并按名字拒启）；**细粒度 token 分解**：`prompt_tokens`/`completion_tokens`/`total_tokens`/`cached_tokens`（OpenAI `prompt_tokens_details` + Anthropic `cache_read_input_tokens`）；**延迟指标**：`forward_latency_ms`（Hydra 自身开销）+ `ttft_ms`（首 token 延迟）。所有数字字段默认 0（无 NULL）。
+- **用量记录**：可插拔 Sink（**`HYDRA_USAGE_SINK` 必填、无默认**：`clickhouse` 共享存储 或 `none` 显式不计量；旧 SQLite sink 已于 2026-10-07 退役并按名字拒启）；**细粒度 token 分解**：`prompt_tokens`/`completion_tokens`/`total_tokens`/`cached_tokens`（OpenAI `prompt_tokens_details` + Anthropic `cache_read_input_tokens`；Anthropic 的 `tokens_in` 为包含 cache read+creation 的官方总输入）；**延迟指标**：`forward_latency_ms`（Hydra 自身开销）+ `ttft_ms`（首 token 延迟）。所有数字字段默认 0（无 NULL）。
 - **按租户 TLS**：基于 SNI 的证书选择，热更新（BoringSSL/OpenSSL）。
 - **管理 REST + UI**：全部配置实体增删改查、Prometheus `/metrics`、内嵌控制台。
 

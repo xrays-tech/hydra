@@ -26,6 +26,16 @@ pub enum NonRouteStrategy {
     Reject,
 }
 
+/// Breaker scope rollback switch (`HYDRA_BREAKER_SCOPE`): `pair` (default)
+/// isolates failures per `(provider, model)`; `provider` collapses every
+/// failure to the host scope (the pre-split behavior).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BreakerScope {
+    #[default]
+    Pair,
+    Provider,
+}
+
 /// Breaker policy (design §8.4 / §15.1 `[breaker]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BreakerPolicy {
@@ -33,6 +43,8 @@ pub struct BreakerPolicy {
     pub threshold: u32,
     /// Probe interval for the background revive task.
     pub probe_interval: Duration,
+    /// Failure attribution scope.
+    pub scope: BreakerScope,
 }
 
 impl Default for BreakerPolicy {
@@ -40,6 +52,7 @@ impl Default for BreakerPolicy {
         Self {
             threshold: 5,
             probe_interval: Duration::from_secs(10),
+            scope: BreakerScope::Pair,
         }
     }
 }
@@ -184,6 +197,16 @@ impl Default for ProxyConfig {
             request_body_timeout_secs: 60,
             session_affinity: true,
         }
+    }
+}
+
+/// Parse `HYDRA_BREAKER_SCOPE`: `provider` selects the legacy provider-wide
+/// rollback; everything else (including unset/garbage) keeps `pair`.
+#[must_use]
+pub fn parse_breaker_scope(raw: Option<&str>) -> BreakerScope {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("provider") => BreakerScope::Provider,
+        _ => BreakerScope::Pair,
     }
 }
 
@@ -473,5 +496,25 @@ mod tests {
             "garbage falls back to ON"
         );
         assert!(ProxyConfig::default().session_affinity);
+    }
+
+    #[test]
+    fn breaker_scope_parse_is_total_and_defaults_to_pair() {
+        assert_eq!(parse_breaker_scope(None), BreakerScope::Pair);
+        assert_eq!(parse_breaker_scope(Some("pair")), BreakerScope::Pair);
+        assert_eq!(
+            parse_breaker_scope(Some(" PROVIDER ")),
+            BreakerScope::Provider
+        );
+        assert_eq!(
+            parse_breaker_scope(Some("provider")),
+            BreakerScope::Provider
+        );
+        assert_eq!(
+            parse_breaker_scope(Some("garbage")),
+            BreakerScope::Pair,
+            "unknown values keep the safe pair default"
+        );
+        assert_eq!(BreakerPolicy::default().scope, BreakerScope::Pair);
     }
 }

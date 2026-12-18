@@ -364,7 +364,7 @@ async fn openai_streaming_usage_persists_to_the_sink() {
 /// output_tokens:1) and `message_delta` (output_tokens:13,
 /// cache_read_input_tokens:7) in a SINGLE HTTP body (the BUG-1 coalesced-chunk
 /// scenario). Both usage objects must be parsed and persisted with correct
-/// last-wins values: tokens_in=42, tokens_out=13, cache_hit_tokens=7.
+/// last-wins values: tokens_in=49 (input 42 + cache_read 7), tokens_out=13, cache_hit_tokens=7.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anthropic_coalesced_streaming_usage_persists_to_the_sink() {
     let auth_server = MockServer::start().await;
@@ -416,7 +416,11 @@ async fn anthropic_coalesced_streaming_usage_persists_to_the_sink() {
 
     let row = sink.wait_for_a_record().await;
     assert_eq!(row.model_key, "claude-3-5-sonnet-test");
-    assert_eq!(row.prompt, Some(42), "input_tokens → tokens_in");
+    assert_eq!(
+        row.prompt,
+        Some(49),
+        "Anthropic total input = input_tokens 42 + cache_read 7"
+    );
     assert_eq!(
         row.completion,
         Some(13),
@@ -541,8 +545,5 @@ async fn forwarded_provider_error_uses_content_length_not_chunked() {
         "forwarded error body must not be chunked"
     );
     let resp_body = resp.text().await.expect("body");
-    assert!(
-        resp_body.contains("provider_error"),
-        "body: {resp_body}"
-    );
+    assert!(resp_body.contains("provider_error"), "body: {resp_body}");
 }

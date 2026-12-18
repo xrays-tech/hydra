@@ -9,18 +9,40 @@
 //!
 //! ## Purity / time-injection
 //! Pure byte→state computation; no I/O, no time. Each chunk is scanned with
-//! `memchr` for `"usage"` (zero-alloc, ~10 GB/s). On a hit, only the ~50-byte
-//! `data:` payload — or the brace-matched usage object for non-stream JSON — is
-//! deserialised. Cross-chunk boundaries are handled by a small tail buffer
-//! activated only when a chunk ends mid-`data:` line (the aligned common path
-//! stays zero-allocation). Schema dispatch is driven by
+//! `memchr` for `"usage"` (zero-alloc, ~10 GB/s). On a hit, only the usage
+//! object(s) in the `data:` payload — or in the non-stream JSON body — are
+//! deserialised. Cross-chunk boundaries are handled by a bounded tail buffer
+//! (see [`MAX_TAIL_BYTES`] / [`MAX_KEYLESS_TAIL`]). Schema dispatch is driven by
 //! [`crate::model::ProviderKind`] (OpenAI / Anthropic / generic).
 //! `data: [DONE]` terminates the stream.
+//!
+//! ## Usage candidates
+//! A payload may echo the whole request, so every brace-matched object following
+//! a `"usage"` key is offered to the active schema. An object carrying none of
+//! the recognised fields is a heterogeneous decoy and is ignored; accepted
+//! fields keep the provider-neutral last-wins-`Some` semantics.
 
-use memchr::{memchr, memmem, memrchr};
+use std::borrow::Cow;
+
+use memchr::{memchr, memmem};
 use serde::Deserialize;
 
 use crate::model::{ProviderKind, Usage};
+
+/// Upper bound on the cross-chunk continuation buffer.
+///
+/// The tail holds at most one incomplete event/usage object. 64 KiB is far
+/// above any provider's usage envelope and keeps the common (aligned-chunk)
+/// path zero-allocation; a larger echo that does not fit is dropped rather than
+/// retained and re-scanned on every read. This is deliberately smaller than the
+/// request-body hard cap (32 MiB): a residual band for enormous echoed events
+/// is accepted to keep memory/CPU bounded.
+const MAX_TAIL_BYTES: usize = 64 * 1024;
+
+/// Continuation window kept when the buffer holds no complete `"usage"` key:
+/// a keyword can only straddle the boundary by `key_len - 1 = 6` bytes, so 64
+/// leaves ample slack while keeping non-JSON bodies at O(1) memory.
+const MAX_KEYLESS_TAIL: usize = 64;
 
 /// The outcome of scanning a single response chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,15 +57,21 @@ pub enum ScanResult {
 
 /// Pure, incremental usage scanner for SSE / non-streaming JSON responses.
 ///
-/// Holds a small tail buffer (populated only when a chunk splits a `data:`
-/// line across a boundary, so the aligned common path stays zero-allocation),
-/// the accumulated [`Usage`], and the [`ProviderKind`] that drives schema
-/// normalisation.
+/// Holds a bounded tail buffer (continuation across chunk boundaries), the
+/// accumulated [`Usage`], the [`ProviderKind`] that drives schema
+/// normalisation, and the Anthropic component values used to derive the
+/// official total input.
 pub struct UsageScanner {
     provider: ProviderKind,
     tail: Vec<u8>,
     usage: Usage,
     seen_any: bool,
+    /// Anthropic per-field last-wins inputs, kept so `tokens_in` can be the
+    /// official total input: uncached input + cache read + cache creation
+    /// (audit H8). `Usage` has no separate cache-creation field.
+    anthropic_input_tokens: Option<u64>,
+    anthropic_cache_read: Option<u64>,
+    anthropic_cache_creation: Option<u64>,
 }
 
 impl UsageScanner {
@@ -54,6 +82,9 @@ impl UsageScanner {
             tail: Vec::new(),
             usage: Usage::default(),
             seen_any: false,
+            anthropic_input_tokens: None,
+            anthropic_cache_read: None,
+            anthropic_cache_creation: None,
         }
     }
 
@@ -79,23 +110,19 @@ impl UsageScanner {
         };
 
         let has_usage = memmem::find(buf, b"\"usage\"").is_some();
-        let has_done = memmem::find(buf, b"[DONE]").is_some();
+        // M9: only a complete, line-start `data: [DONE]` line terminates. A
+        // `[DONE]` in a response string/JSON value is ordinary content.
+        let has_done = has_complete_done_line(buf);
 
         if has_usage {
             // Absorb EVERY usage-bearing payload in the chunk, in forward
             // stream order. Multiple usage objects may coalesce into one TCP
             // chunk (e.g. Anthropic `message_start` + `message_delta` arriving
             // together); parsing only the first would silently drop the rest.
-            let mut absorbed_any = false;
-            for json in extract_all_usage_objects(buf) {
-                if self.absorb(json) {
-                    absorbed_any = true;
-                }
-            }
-            // Buffer any incomplete trailing data: line for cross-chunk
-            // reassembly (a usage object split mid-JSON across two chunks).
-            // `buffer_incomplete_tail` skips already-absorbed complete objects,
-            // so this never double-counts.
+            let absorbed_any = self.absorb_buffer(buf);
+            // Buffer any incomplete trailing usage object for cross-chunk
+            // reassembly. `buffer_incomplete_tail` leaves already-complete
+            // objects alone, so this never double-counts.
             self.buffer_incomplete_tail(buf);
             return if absorbed_any {
                 if has_done {
@@ -122,147 +149,312 @@ impl UsageScanner {
     /// observed. Fields are the neutral [`Usage`] names (tokens_in /
     /// cache_hit_tokens / tokens_out); there is deliberately no
     /// derived `total_tokens`.
-    pub fn finalize(self) -> Option<Usage> {
+    ///
+    /// The residual pointer is flushed through the same `absorb_buffer` helper
+    /// used by [`UsageScanner::scan_chunk`] — a defensive (and idempotent)
+    /// completion for "the tail still holds parseable bytes and no further
+    /// chunk arrives" (fix-plan §3 C10).
+    pub fn finalize(mut self) -> Option<Usage> {
+        if !self.tail.is_empty() {
+            let tail = std::mem::take(&mut self.tail);
+            let _ = self.absorb_buffer(&tail);
+        }
         if !self.seen_any {
             return None;
         }
         Some(self.usage)
     }
 
-    /// Deserialise the small bare usage object and fold it into the
-    /// accumulator per the active provider schema. Returns `true` if a usage
-    /// object was parsed.
+    /// Absorb every usage-bearing payload in `buf`, in forward stream order.
+    ///
+    /// For SSE-framed responses, iterates ALL `data:` lines that contain a
+    /// `"usage"` key and offers each candidate object within the line. For
+    /// non-streaming JSON (no `data:` framing), offers the candidates of the
+    /// raw buffer. Returns `true` when at least one object was absorbed.
+    fn absorb_buffer(&mut self, buf: &[u8]) -> bool {
+        let mut absorbed = false;
+
+        // M9: assemble each SSE event's `data:` lines (joined by `\n`, per the
+        // SSE spec) and scan the event payload. This handles both repeated
+        // `data:` events and pretty-printed JSON split across multiple `data:`
+        // lines; only line-start `data:` is treated as framing (a `data:` inside
+        // a JSON string is ordinary content).
+        for payload in sse_event_payloads(buf) {
+            let payload = payload.as_ref();
+            if memmem::find(payload, b"\"usage\"").is_some() {
+                for candidate in usage_object_candidates(payload) {
+                    if self.absorb(candidate) {
+                        absorbed = true;
+                    }
+                }
+            }
+        }
+        if !absorbed {
+            // Fallback for non-SSE JSON and for pretty-printed JSON whose raw
+            // newlines are not `data:`-prefixed. The brace matcher tolerates the
+            // surrounding `data:`/event text because it starts at the object
+            // value of the `"usage"` key and tracks only braces/strings.
+            for candidate in usage_object_candidates(buf) {
+                if self.absorb(candidate) {
+                    absorbed = true;
+                }
+            }
+        }
+        absorbed
+    }
+
+    /// Offer one brace-matched candidate object to the active provider schema.
+    /// Returns `true` when the candidate was accepted (fix-plan §3 C4/C5).
     fn absorb(&mut self, json: &[u8]) -> bool {
         match self.provider {
-            // OpenAI / Generic: a single authoritative usage object (the final
-            // chunk). Last-wins — these providers are not incremental.
-            ProviderKind::OpenAi | ProviderKind::Generic => {
-                let Ok(u) = serde_json::from_slice::<OpenAiUsageFields>(json) else {
-                    return false;
-                };
-                // Both families' spellings, and — like the Anthropic branch below
-                // — only `Some` values assign. Unconditional assignment looked
-                // equivalent because these providers send one authoritative
-                // object, but a stream CAN carry a second usage object that omits
-                // fields (`{"usage":{"completion_tokens":5}}`, `{"usage":{}}`, or a
-                // gateway's `{"usage":{"total_tokens":…}}`). Assigning that
-                // overwrote `tokens_in`/`tokens_out` with `None`, erasing the
-                // values already read, so the totals came out too LOW: quota and
-                // billing silently under-counted (the fail-open direction).
-                if let Some(v) = u.prompt_tokens.or(u.input_tokens) {
-                    self.usage.tokens_in = Some(v);
-                }
-                if let Some(v) = u.completion_tokens.or(u.output_tokens) {
-                    self.usage.tokens_out = Some(v);
-                }
-                if let Some(v) = u
-                    .prompt_tokens_details
-                    .and_then(|d| d.cached_tokens)
-                    .or(u.cached_tokens)
-                    .or(u.cache_read_input_tokens)
-                {
-                    self.usage.cache_hit_tokens = Some(v);
-                }
-                self.seen_any = true;
-                true
-            }
-            // Anthropic: all usage fields are final/cumulative values.
-            // `message_start.usage` carries the final `input_tokens` and an
-            // initial `output_tokens` (often 1); `message_delta.usage` carries
-            // the cumulative/final `output_tokens` and `cache_read_input_tokens`.
-            // Last-wins (assignment) in stream order, so message_delta's values
-            // override message_start's initial ones — never delta-sum.
-            ProviderKind::Anthropic => {
-                let Ok(u) = serde_json::from_slice::<AnthropicUsageFields>(json) else {
-                    return false;
-                };
-                // Both families' spellings, mirroring the OpenAI branch. Only
-                // `Some` values assign, so a field absent from this event cannot
-                // erase a value an earlier one carried.
-                if let Some(v) = u.input_tokens.or(u.prompt_tokens) {
-                    self.usage.tokens_in = Some(v);
-                }
-                if let Some(v) = u.output_tokens.or(u.completion_tokens) {
-                    self.usage.tokens_out = Some(v);
-                }
-                if let Some(v) = u.cache_read_input_tokens.or(u.cached_tokens) {
-                    self.usage.cache_hit_tokens = Some(v);
-                }
-                self.seen_any = true;
-                true
-            }
+            ProviderKind::OpenAi | ProviderKind::Generic => self.absorb_openai(json),
+            ProviderKind::Anthropic => self.absorb_anthropic(json),
         }
     }
 
-    /// Upper bound on a retained incomplete-JSON tail.
-    ///
-    /// The tail exists so a usage object (or `data:` line) split across two reads
-    /// is reassembled; without a cap a large body would let the tail grow to the
-    /// body size, and every `scan_chunk` re-scans the accumulated buffer (the
-    /// brace-match is linear), i.e. quadratic work in the number of reads. 64 KiB
-    /// is far above any provider's usage envelope.
-    ///
-    /// It applies to BOTH framing paths. It used to be checked only on the
-    /// non-SSE path, so a single unterminated `data:` line longer than the cap
-    /// was carried in full and re-scanned on every read — the cap was advertised
-    /// as bounding the tail while the streaming path had no bound at all.
-    const MAX_JSON_TAIL: usize = 64 * 1024;
+    /// OpenAI / Generic normalisation: two plausibility gates + per-field write.
+    fn absorb_openai(&mut self, json: &[u8]) -> bool {
+        let Ok(u) = serde_json::from_slice::<OpenAiUsageFields>(json) else {
+            return false;
+        };
+        // Gate 1 — is this a usage object at all? A heterogeneous decoy
+        // (e.g. an echoed JSON-Schema fragment) carries none of these keys.
+        let has_key = u.prompt_tokens.is_some()
+            || u.input_tokens.is_some()
+            || u.completion_tokens.is_some()
+            || u.output_tokens.is_some()
+            || u.prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .is_some()
+            || u.cached_tokens.is_some()
+            || u.cache_read_input_tokens.is_some();
+        if !has_key {
+            return false;
+        }
+        let tokens_in = u.prompt_tokens.or(u.input_tokens);
+        let tokens_out = u.completion_tokens.or(u.output_tokens);
+        let cached = u
+            .prompt_tokens_details
+            .and_then(|d| d.cached_tokens)
+            .or(u.cached_tokens)
+            .or(u.cache_read_input_tokens);
+        // Last-wins-`Some` per field: a later object that omits a field never
+        // erases the value an earlier object carried.
+        if let Some(v) = tokens_in {
+            self.usage.tokens_in = Some(v);
+        }
+        if let Some(v) = tokens_out {
+            self.usage.tokens_out = Some(v);
+        }
+        if let Some(v) = cached {
+            self.usage.cache_hit_tokens = Some(v);
+        }
+        self.seen_any = true;
+        true
+    }
 
-    /// Carry an incomplete trailing `data:` line into the next chunk. Only
-    /// activates when the buffer is not newline-terminated and the trailing
-    /// portion begins a `data:` line, so aligned chunks stay zero-allocation.
-    ///
-    /// If the trailing line already yielded a COMPLETE usage object (absorbed
-    /// above), it is NOT re-buffered — that would double-count on the next
-    /// chunk. Only genuinely incomplete usage JSON (or non-usage `data:` lines)
-    /// is carried forward for reassembly.
-    fn buffer_incomplete_tail(&mut self, buf: &[u8]) {
-        if buf.is_empty() || buf.ends_with(b"\n") {
-            return;
+    /// Anthropic normalisation: per-field last-wins `Some`, then recompute the
+    /// neutral `tokens_in` as the official TOTAL input:
+    /// input_tokens (uncached) + cache_read + cache_creation. `cache_hit_tokens`
+    /// remains the cache-read subset. Cross-family field fallbacks are accepted
+    /// because the schema is chosen by the request path while field names come
+    /// from whichever upstream answered.
+    fn absorb_anthropic(&mut self, json: &[u8]) -> bool {
+        let Ok(u) = serde_json::from_slice::<AnthropicUsageFields>(json) else {
+            return false;
+        };
+        let has_key = u.input_tokens.is_some()
+            || u.prompt_tokens.is_some()
+            || u.output_tokens.is_some()
+            || u.completion_tokens.is_some()
+            || u.cache_read_input_tokens.is_some()
+            || u.cache_creation_input_tokens.is_some()
+            || u.cached_tokens.is_some();
+        if !has_key {
+            return false;
         }
-        let start = memrchr(b'\n', buf).map(|i| i + 1).unwrap_or(0);
-        let trailing = &buf[start..];
-        if memmem::find(trailing, b"data:").is_none() {
-            // NOT SSE framing: a non-streaming `application/json` response (or a
-            // provider that answers a stream request with one body). This path
-            // used to return here, so a usage object split across two reads was
-            // never seen again — the second read does not contain `"usage"` at
-            // all, so nothing absorbed it and the tokens were recorded as NULL
-            // for a perfectly successful 200.
-            //
-            // Keep the tail from the START of the incomplete usage object
-            // onwards, so the next chunk completes it. A complete object needs no
-            // tail (it was absorbed already).
-            if let Some(at) = memmem::find(buf, b"\"usage\"") {
-                let candidate = &buf[at..];
-                if candidate.len() <= Self::MAX_JSON_TAIL
-                    && extract_usage_object(candidate).is_none()
-                {
-                    self.tail.extend_from_slice(candidate);
-                }
-            }
-            return;
+        if let Some(v) = u.input_tokens.or(u.prompt_tokens) {
+            self.anthropic_input_tokens = Some(v);
         }
-        // A complete, already-absorbed usage object on the trailing line must
-        // not be re-buffered (double-count). Skip only when the brace-match
-        // succeeds; an incomplete object (no closing `}`) still needs the tail.
-        if memmem::find(trailing, b"\"usage\"").is_some()
-            && extract_usage_object(trailing).is_some()
+        if let Some(v) = u.cache_read_input_tokens.or(u.cached_tokens) {
+            self.anthropic_cache_read = Some(v);
+            self.usage.cache_hit_tokens = Some(v);
+        }
+        if let Some(v) = u.cache_creation_input_tokens {
+            self.anthropic_cache_creation = Some(v);
+        }
+        if self.anthropic_input_tokens.is_some()
+            || self.anthropic_cache_read.is_some()
+            || self.anthropic_cache_creation.is_some()
         {
+            let total = self
+                .anthropic_input_tokens
+                .unwrap_or(0)
+                .saturating_add(self.anthropic_cache_read.unwrap_or(0))
+                .saturating_add(self.anthropic_cache_creation.unwrap_or(0));
+            self.usage.tokens_in = Some(total);
+        }
+        if let Some(v) = u.output_tokens.or(u.completion_tokens) {
+            self.usage.tokens_out = Some(v);
+        }
+        self.seen_any = true;
+        true
+    }
+
+    /// Carry an incomplete trailing usage object into the next chunk
+    /// (fix-plan §3 C1: one bounded rule, `data:` is a start marker only).
+    ///
+    /// 1. Early return: an empty buffer or a newline-terminated one cannot end
+    ///    mid-object.
+    /// 2. `k` = **last** `"usage"` key. If its object is complete, stop (the
+    ///    object was already absorbed) but still keep the small trailing
+    ///    window, so a *new* key split right after it is not lost. Replaying
+    ///    that window is idempotent (same bytes, same order, monotone
+    ///    retained bytes are absolute, so re-absorbing is idempotent).
+    /// 3. Otherwise continue from the nearest `data:` **before** `k` (keeps the
+    ///    SSE frame header), else from `k`; with no key at all, from the last
+    ///    `data:` or the trailing window.
+    fn buffer_incomplete_tail(&mut self, buf: &[u8]) {
+        if buf.is_empty() {
             return;
         }
-        // `self.tail` was taken at the top of `scan_chunk`, so what is retained is
-        // exactly this `trailing` slice: bounding it here bounds the buffer. An
-        // over-cap tail is DROPPED rather than accumulated — a `data:` line that
-        // long is not a usage envelope, and re-scanning it on every read is the
-        // quadratic path the cap exists to prevent.
-        if trailing.len() > Self::MAX_JSON_TAIL {
+        let last_key = memmem::rfind(buf, b"\"usage\"");
+        // M9: decide by whether the LAST usage object is complete, not by a
+        // trailing newline. Pretty-printed JSON has newlines inside the object;
+        // the old `ends_with("\n")` early return dropped the continuation.
+        if let Some(k) = last_key {
+            if brace_match_from(buf, k).is_none() {
+                // Retain from the line-start `data:` before the key (the whole
+                // event payload is needed to reassemble multi-line data), or
+                // from the key itself for non-SSE pretty JSON.
+                let start = rfind_data_line(buf, k).unwrap_or(k);
+                self.push_tail(buf.get(start..).unwrap_or_default());
+                return;
+            }
+        }
+        // Nothing incomplete. A newline-terminated buffer cannot split a new
+        // key/frame; non-newline buffers keep only the small key-straddle
+        // window (replaying it is idempotent).
+        if buf.ends_with(b"\n") {
             return;
         }
-        self.tail.extend_from_slice(trailing);
+        let from = buf.len().saturating_sub(MAX_KEYLESS_TAIL);
+        self.push_tail(buf.get(from..).unwrap_or_default());
+    }
+
+    /// Append a continuation fragment, honouring [`MAX_TAIL_BYTES`].
+    ///
+    /// `push_tail` is only ever called from `buffer_incomplete_tail`, right
+    /// after `scan_chunk` took the previous tail into `buf` — hence the
+    /// emptiness invariant and the single bound on the fragment.
+    fn push_tail(&mut self, frag: &[u8]) {
+        debug_assert!(
+            self.tail.is_empty(),
+            "push_tail must run after scan_chunk took the tail"
+        );
+        if self.tail.len() + frag.len() > MAX_TAIL_BYTES {
+            self.tail.clear();
+            return;
+        }
+        self.tail.extend_from_slice(frag);
     }
 }
 
+/// Find `data:` only at the start of a line (M9): a `data:` inside a JSON string
+/// or response text is not SSE framing.
+fn rfind_data_line(buf: &[u8], before: usize) -> Option<usize> {
+    let mut end = before.min(buf.len());
+    while let Some(rel) = memmem::rfind(&buf[..end], b"data:") {
+        if rel == 0 || buf[rel - 1] == b'\n' {
+            return Some(rel);
+        }
+        end = rel;
+    }
+    None
+}
+
+/// True iff `buf` contains a **complete** (newline-terminated) SSE line whose
+/// data payload is exactly `[DONE]`. A `[DONE]` substring in response content
+/// or a partial `data: [DONE` at a chunk boundary is not a terminator (M9).
+fn has_complete_done_line(buf: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let Some(rel) = memchr(b'\n', &buf[pos..]) else {
+            return false;
+        };
+        let line_end = pos + rel;
+        let line = buf.get(pos..line_end).unwrap_or_default();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            let payload = rest.strip_prefix(b" ").unwrap_or(rest);
+            if payload.trim_ascii() == b"[DONE]" {
+                return true;
+            }
+        }
+        pos = line_end + 1;
+    }
+    false
+}
+
+/// Flush one event's data lines into a payload (borrowed when there is a single
+/// line, joined owned buffer for multi-line data).
+fn flush_sse_event<'a>(lines: &mut Vec<&'a [u8]>, out: &mut Vec<Cow<'a, [u8]>>) {
+    if lines.is_empty() {
+        return;
+    }
+    if lines.len() == 1 {
+        out.push(Cow::Borrowed(lines[0]));
+    } else {
+        let cap = lines.iter().map(|l| l.len()).sum::<usize>() + lines.len() - 1;
+        let mut joined = Vec::with_capacity(cap);
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                joined.push(b'\n');
+            }
+            joined.extend_from_slice(line);
+        }
+        out.push(Cow::Owned(joined));
+    }
+    lines.clear();
+}
+
+/// Assemble SSE event data payloads from line-start `data:` lines. Consecutive
+/// data lines in one event are joined with `\n` (SSE spec); blank lines end an
+/// event. A trailing event without a blank line is still returned so a complete
+/// usage object can be absorbed before the next chunk; replay via the tail is
+/// idempotent.
+///
+/// The common single-line `data:` event is borrowed from `buf` (no copy); only
+/// a multi-line event is joined into an owned buffer (M-2). This matters for
+/// large echoed Responses events where the tail can be up to 32 MiB.
+fn sse_event_payloads(buf: &[u8]) -> Vec<Cow<'_, [u8]>> {
+    let mut out: Vec<Cow<'_, [u8]>> = Vec::new();
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let line_end = memchr(b'\n', &buf[pos..])
+            .map(|r| pos + r)
+            .unwrap_or(buf.len());
+        let line = buf.get(pos..line_end).unwrap_or_default();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            flush_sse_event(&mut lines, &mut out);
+        } else if let Some(rest) = line.strip_prefix(b"data:") {
+            let payload = rest.strip_prefix(b" ").unwrap_or(rest);
+            lines.push(payload);
+        }
+        if line_end == buf.len() {
+            break;
+        }
+        pos = line_end + 1;
+    }
+    flush_sse_event(&mut lines, &mut out);
+    out
+}
+
+/// Write one neutral field: a candidate's `Some(0)` never clobbers an existing
+/// non-zero value (fix-plan §3 C5), and `None` never writes.
 /// Advance `idx` past any ASCII whitespace, clamped to `buf.len()`.
 fn skip_ws(buf: &[u8], mut idx: usize) -> usize {
     while idx < buf.len() && buf[idx].is_ascii_whitespace() {
@@ -271,60 +463,43 @@ fn skip_ws(buf: &[u8], mut idx: usize) -> usize {
     idx
 }
 
-/// Extract every bare usage object in `buf`, in forward stream order.
+/// Every brace-matched object following a `"usage"` key, in forward order.
 ///
-/// For SSE-framed responses, iterates ALL `data:` lines that contain a
-/// `"usage"` key and brace-matches the usage object within each payload — so
-/// multiple usage objects coalesced into one chunk (e.g. Anthropic
-/// `message_start` + `message_delta`) are all yielded. For non-streaming JSON
-/// (no `data:` framing), brace-matches the usage object in the raw buffer.
-/// Returns borrowed slices — the JSON content is never copied.
-fn extract_all_usage_objects(buf: &[u8]) -> Vec<&'_ [u8]> {
+/// A payload may echo the request (Responses) and therefore carry several
+/// `"usage"` keys; each is a *candidate* and the plausibility gates in
+/// [`UsageScanner::absorb`] decide which one is authoritative. Returns borrowed
+/// slices — the JSON content is never copied.
+///
+/// The scan advances **7 bytes past every matched key** (even when the object
+/// fails to brace-match), so nested `"usage"` keys are also enumerated and the
+/// loop can never stall.
+fn usage_object_candidates(buf: &[u8]) -> Vec<&'_ [u8]> {
+    const KEY: &[u8] = b"\"usage\"";
     let mut out = Vec::new();
-    let mut search_from = 0;
-    let mut found_sse_line = false;
-    while search_from < buf.len() {
-        let Some(rest) = buf.get(search_from..) else {
+    let mut from = 0;
+    while from < buf.len() {
+        let Some(rest) = buf.get(from..) else {
             break;
         };
-        let Some(rel) = memmem::find(rest, b"data:") else {
+        let Some(rel) = memmem::find(rest, KEY) else {
             break;
         };
-        let data_start = search_from + rel;
-        let payload_start = skip_ws(buf, data_start + b"data:".len());
-        let line_end = match buf.get(payload_start..).and_then(|r| memchr(b'\n', r)) {
-            Some(r) => payload_start + r,
-            None => buf.len(),
-        };
-        let Some(payload) = buf.get(payload_start..line_end) else {
-            break;
-        };
-        if memmem::find(payload, b"\"usage\"").is_some() {
-            found_sse_line = true;
-            if let Some(json) = extract_usage_object(payload) {
-                out.push(json);
-            }
+        let key_pos = from + rel;
+        if let Some(obj) = brace_match_from(buf, key_pos) {
+            out.push(obj);
         }
-        if line_end <= data_start {
-            break; // defensive: avoid infinite loop on zero-advance
-        }
-        search_from = line_end;
-    }
-    if !found_sse_line {
-        // Non-streaming JSON (no SSE `data:` framing): brace-match the whole buffer.
-        if let Some(json) = extract_usage_object(buf) {
-            out.push(json);
-        }
+        from = key_pos + KEY.len();
     }
     out
 }
 
-/// For non-streaming JSON (no SSE `data:` framing): brace-match the object
-/// following the `"usage"` key and return it as a borrowed slice. Handles
-/// quoted strings and escapes so braces inside string values are ignored.
-fn extract_usage_object(buf: &[u8]) -> Option<&[u8]> {
-    let usage_pos = memmem::find(buf, b"\"usage\"")?;
-    let after_key = usage_pos + b"\"usage\"".len();
+/// Brace-match the object value of the `"usage"` key at `key_pos`.
+///
+/// Handles quoted strings and escapes so braces inside string values are
+/// ignored. Returns `None` when the value is absent, is not an object (e.g.
+/// `null`) or the object is not yet complete in `buf`.
+fn brace_match_from(buf: &[u8], key_pos: usize) -> Option<&[u8]> {
+    let after_key = key_pos + b"\"usage\"".len();
     let rest = buf.get(after_key..)?;
     let colon_rel = memchr(b':', rest)?;
     let obj_start = skip_ws(buf, after_key + colon_rel + 1);
@@ -382,11 +557,8 @@ struct OpenAiUsageFields {
     /// OpenAI-compatible gateways surface it outside the details sub-object).
     #[serde(default)]
     cached_tokens: Option<u64>,
-    /// The Anthropic spelling, accepted here for the same reason the Anthropic
-    /// struct accepts OpenAI's: the schema is chosen by the REQUEST path, but the
-    /// field names come from whichever upstream answered. Without this, an
-    /// Anthropic-shaped upstream behind an OpenAI-shaped route reported cached
-    /// tokens as NULL.
+    /// The Anthropic spelling, accepted because the schema is chosen by the
+    /// request path while field names come from whichever upstream answered.
     #[serde(default)]
     cache_read_input_tokens: Option<u64>,
 }
@@ -407,24 +579,62 @@ struct AnthropicUsageFields {
     /// Anthropic prompt-cache read hits (mirrors OpenAI `cached_tokens`).
     #[serde(default)]
     cache_read_input_tokens: Option<u64>,
-    /// OpenAI-family fallback names, accepted for the SAME reason the OpenAI
-    /// branch accepts the Anthropic ones: the scanner's job is to extract usage,
-    /// not to enforce which family produced it.
-    ///
-    /// The scanner is chosen by the REQUEST PATH (`protocol_for_path`: a client
-    /// POSTing `/v1/messages` gets the Anthropic schema, and that path also
-    /// decides the credential header), while the field names come from the
-    /// UPSTREAM's response. A `/v1/messages` request routed to an
-    /// OpenAI-compatible upstream therefore matched the Anthropic schema, parsed
-    /// the usage object successfully, found none of its three fields, and
-    /// recorded `Some(Usage { all None })` — i.e. a 200 with tokens silently
-    /// NULL in the metering store, invisible to every test that only checked the
-    /// status.
+    /// Anthropic prompt-cache writes (creation). Part of total input tokens but
+    /// not a cache hit.
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+    /// OpenAI-family fallback names, accepted for the same reason the OpenAI
+    /// branch accepts the Anthropic spelling.
     #[serde(default)]
     prompt_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens: Option<u64>,
-    /// Generic-provider spelling of the cache-hit count.
     #[serde(default)]
     cached_tokens: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AC10③ (white box): the continuation buffer stays bounded even when the
+    /// stream never yields a key, and is dropped once an unclosed object blows
+    /// past the cap. White box because `tail` is private and C8 forbids
+    /// widening the public surface for a test.
+    #[test]
+    fn tail_bounds_keyless_and_capped() {
+        // (1) Keyless junk (no `data:`, no `"usage"`): only the small window
+        // is ever retained, whatever the body size.
+        let mut scanner = UsageScanner::new(ProviderKind::Generic);
+        let block = vec![b'x'; 1024];
+        for _ in 0..1024 {
+            scanner.scan_chunk(&block);
+            assert!(
+                scanner.tail.len() <= MAX_KEYLESS_TAIL,
+                "keyless tail grew to {}",
+                scanner.tail.len()
+            );
+        }
+        assert_eq!(scanner.finalize(), None);
+
+        // (2) A framed object that never closes grows up to the cap, then the
+        // cap trips and clears it — never unbounded. The loop bound follows the
+        // constant so raising it cannot silently stop exercising the CAP.
+        let mut scanner = UsageScanner::new(ProviderKind::Generic);
+        scanner.scan_chunk(b"data: {\"usage\":{");
+        let digits = vec![b'1'; 8 * 1024];
+        let blocks = MAX_TAIL_BYTES / digits.len() + 2;
+        let mut tripped = false;
+        for _ in 0..blocks {
+            scanner.scan_chunk(&digits);
+            assert!(
+                scanner.tail.len() <= MAX_TAIL_BYTES,
+                "tail exceeded the cap: {}",
+                scanner.tail.len()
+            );
+            tripped |= scanner.tail.is_empty();
+        }
+        assert!(tripped, "the cap must trip and clear the tail");
+        assert_eq!(scanner.finalize(), None);
+    }
 }

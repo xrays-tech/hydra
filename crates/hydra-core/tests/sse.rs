@@ -406,7 +406,7 @@ fn usage_anthropic_cached_tokens() {
     assert_eq!(
         scanner.finalize(),
         Some(Usage {
-            tokens_in: Some(120),
+            tokens_in: Some(197), // official total input: 120 + cache_read 77
             tokens_out: Some(30),
             cache_hit_tokens: Some(77),
         })
@@ -464,7 +464,7 @@ fn usage_anthropic_coalesced_in_one_chunk() {
     assert_eq!(
         scanner.finalize(),
         Some(Usage {
-            tokens_in: Some(42),       // input_tokens from message_start
+            tokens_in: Some(49),       // official total: input 42 + cache_read 7
             tokens_out: Some(13),      // output_tokens: last-wins (13, not 1)
             cache_hit_tokens: Some(7), // cache_read_input_tokens from message_delta
         })
@@ -495,7 +495,7 @@ fn usage_anthropic_separate_chunks() {
     assert_eq!(
         scanner.finalize(),
         Some(Usage {
-            tokens_in: Some(42),
+            tokens_in: Some(49),
             tokens_out: Some(13),
             cache_hit_tokens: Some(7),
         })
@@ -543,7 +543,7 @@ fn usage_anthropic_split_across_chunks() {
     assert_eq!(
         scanner.finalize(),
         Some(Usage {
-            tokens_in: Some(42),
+            tokens_in: Some(49),
             tokens_out: Some(13),
             cache_hit_tokens: Some(7),
         })
@@ -570,6 +570,113 @@ fn usage_openai_split_across_chunks_no_double_count() {
         Some(Usage {
             tokens_in: Some(10),
             tokens_out: Some(5),
+            ..Default::default()
+        })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// H8 + M9 (dogress2 audit 2026-12-15): Anthropic total input and SSE framing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn usage_anthropic_total_input_includes_cache_creation() {
+    let mut scanner = UsageScanner::new(ProviderKind::Anthropic);
+    scanner.scan_chunk(
+        b"data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":50}}\n",
+    );
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(160),
+            tokens_out: Some(5),
+            cache_hit_tokens: Some(100),
+        })
+    );
+}
+
+#[test]
+fn usage_anthropic_later_event_omitting_a_component_keeps_the_total() {
+    let mut scanner = UsageScanner::new(ProviderKind::Anthropic);
+    scanner.scan_chunk(
+        b"data: {\"type\":\"message_start\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":50}}\n\n",
+    );
+    scanner.scan_chunk(
+        b"data: {\"type\":\"message_delta\",\"usage\":{\"cache_read_input_tokens\":100}}\n\n",
+    );
+    scanner.scan_chunk(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n");
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(160),
+            tokens_out: Some(7),
+            cache_hit_tokens: Some(100),
+        })
+    );
+}
+
+#[test]
+fn usage_pretty_printed_multiline_data_is_reassembled() {
+    let event = concat!(
+        "event: response.completed\n",
+        "data: {\n",
+        "data:   \"type\": \"response.completed\",\n",
+        "data:   \"usage\": {\n",
+        "data:     \"input_tokens\": 10,\n",
+        "data:     \"output_tokens\": 4\n",
+        "data:   }\n",
+        "data: }\n",
+        "\n",
+    )
+    .as_bytes();
+    for chunk_size in [1usize, 2, 3, 5, 7, 11, 16, 64] {
+        let mut scanner = UsageScanner::new(ProviderKind::Generic);
+        for chunk in event.chunks(chunk_size) {
+            scanner.scan_chunk(chunk);
+        }
+        assert_eq!(
+            scanner.finalize(),
+            Some(Usage {
+                tokens_in: Some(10),
+                tokens_out: Some(4),
+                ..Default::default()
+            }),
+            "chunk_size={chunk_size}"
+        );
+    }
+}
+
+#[test]
+fn usage_pretty_json_with_raw_newlines_survives_splitting_at_newline() {
+    let event = b"data: {\n  \"usage\": {\n    \"prompt_tokens\": 8,\n    \"completion_tokens\": 2\n  }\n}\n";
+    for cut in [23usize, 26, 30, 40] {
+        let (a, b) = event.split_at(cut.min(event.len()));
+        let mut scanner = UsageScanner::new(ProviderKind::OpenAi);
+        scanner.scan_chunk(a);
+        scanner.scan_chunk(b);
+        assert_eq!(
+            scanner.finalize(),
+            Some(Usage {
+                tokens_in: Some(8),
+                tokens_out: Some(2),
+                ..Default::default()
+            }),
+            "cut={cut}"
+        );
+    }
+}
+
+#[test]
+fn usage_ignores_data_and_done_substrings_in_content() {
+    let body = br#"{"text":"decoy data: {\"usage\":{\"prompt_tokens\":999}} [DONE]","usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+    let mut scanner = UsageScanner::new(ProviderKind::OpenAi);
+    let r = scanner.scan_chunk(body);
+    assert_ne!(r, ScanResult::Done, "a [DONE] string is not a terminator");
+    assert_eq!(
+        scanner.finalize(),
+        Some(Usage {
+            tokens_in: Some(7),
+            tokens_out: Some(3),
             ..Default::default()
         })
     );

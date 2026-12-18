@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hydra_core::model::{protocol_for_path, Provider, ProviderKind};
-use hydra_core::rewrite::rewrite_path;
+use hydra_core::rewrite::{rewrite_path, validate_path, PathReject};
 use pingora_http::RequestHeader;
 
 use crate::proxy::peer::parse_endpoint;
@@ -144,10 +144,16 @@ impl ProviderClient {
     /// `Bytes` refcount bump, so each failover attempt reuses the same bytes
     /// (design §4.3, Oracle correction #2).
     ///
-    /// Returns a `RequestBuilder` (infallible to construct) so the failover
-    /// loop can rebuild fresh per candidate without owning a `Client` handle.
-    /// The downstream-relevant headers (`Accept`, `Content-Type`) are forwarded
-    /// from the original request where present, then overridden as needed.
+    /// Returns a `RequestBuilder` so the failover loop can rebuild fresh per
+    /// candidate without owning a `Client` handle. The downstream-relevant
+    /// headers (`Accept`, `Content-Type`) are forwarded from the original
+    /// request where present, then overridden as needed.
+    ///
+    /// Fails with [`PathReject`] when the client path cannot be forwarded
+    /// safely — a `.`/`..` segment (or a percent-encoded one) would escape the
+    /// provider's configured base path once the HTTP client normalizes the URL.
+    /// The check happens before any request is built, so no provider is ever
+    /// contacted for such a path.
     pub fn build_request(
         &self,
         original: &RequestHeader,
@@ -155,19 +161,22 @@ impl ProviderClient {
         upstream_key: &str,
         body: &Bytes,
         trace_id: &str,
-    ) -> reqwest::RequestBuilder {
+    ) -> Result<reqwest::RequestBuilder, PathReject> {
+        let path = original.uri.path();
         let endpoint = parse_endpoint(&provider.endpoint);
         let url = match &endpoint {
-            Some(ep) => rewrite_path(original.uri.path(), ep),
+            Some(ep) => rewrite_path(path, ep)?,
             None => {
                 // Malformed endpoint (loader normally rejects these; a reload
                 // data-graph inconsistency can still reach here). Fall back to
                 // the raw endpoint string + the request path so the attempt
-                // fails loudly at the network layer rather than panicking.
+                // fails loudly at the network layer rather than panicking — but
+                // never with an escaping path.
+                validate_path(path)?;
                 format!(
                     "{}/{}",
                     provider.endpoint.trim_end_matches('/'),
-                    original.uri.path().trim_start_matches('/')
+                    path.trim_start_matches('/')
                 )
             }
         };
@@ -221,7 +230,7 @@ impl ProviderClient {
             builder = builder.header("Content-Type", ct);
         }
 
-        builder
+        Ok(builder)
     }
 
     /// Execute a built request and return the streaming response. The failover
@@ -484,13 +493,15 @@ mod tests {
         let body = Bytes::from_static(b"{\"model\":\"gpt-4\"}");
         // We can't easily inspect a RequestBuilder's headers/url without
         // building it; build() is infallible for well-formed input.
-        let rb = pc.build_request(
-            &header("/v1/chat/completions"),
-            &provider,
-            "sk-upstream-secret",
-            &body,
-            "trace-1",
-        );
+        let rb = pc
+            .build_request(
+                &header("/v1/chat/completions"),
+                &provider,
+                "sk-upstream-secret",
+                &body,
+                "trace-1",
+            )
+            .expect("build request");
         let req = rb.build().expect("build request");
         assert_eq!(req.method(), reqwest::Method::POST);
         assert_eq!(
@@ -520,6 +531,33 @@ mod tests {
     }
 
     #[test]
+    fn build_rejects_a_path_that_escapes_the_endpoint_prefix() {
+        use hydra_core::rewrite::PathReject;
+        let pc = ProviderClient::new().expect("build provider client");
+        let provider = Provider {
+            id: "p1".into(),
+            key: "openai".into(),
+            name: "OpenAI".into(),
+            endpoint: "https://api.openai.com/base".into(),
+            weight: 1,
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            max_concurrency: None,
+            max_queue_depth: None,
+            queue_wait_timeout_ms: None,
+        };
+        let body = Bytes::from_static(b"{}");
+        for path in ["/v1/../../admin", "/v1/%2e%2e/admin", "/v1/a%2fb"] {
+            let err = pc
+                .build_request(&header(path), &provider, "sk", &body, "trace")
+                .expect_err("unsafe path must be rejected");
+            assert_eq!(err, PathReject::Traversal, "path {path}");
+        }
+        // A raw space cannot be represented in a Pingora URI at all; the
+        // malformed half is covered by `hydra_core`'s validate_path matrix.
+    }
+
+    #[test]
     fn build_applies_endpoint_path_prefix() {
         let pc = ProviderClient::new().expect("build provider client");
         let provider = Provider {
@@ -535,13 +573,15 @@ mod tests {
             queue_wait_timeout_ms: None,
         };
         let body = Bytes::from_static(b"{}");
-        let rb = pc.build_request(
-            &header("/v1/chat/completions"),
-            &provider,
-            "k",
-            &body,
-            "trace",
-        );
+        let rb = pc
+            .build_request(
+                &header("/v1/chat/completions"),
+                &provider,
+                "k",
+                &body,
+                "trace",
+            )
+            .expect("build request");
         let req = rb.build().expect("build");
         assert_eq!(
             req.url().as_str(),
@@ -569,7 +609,9 @@ mod tests {
         };
         let body = Bytes::from_static(b"{\"model\":\"claude-3-5-sonnet\"}");
         let original = header_with("/v1/messages", "anthropic-version", "2023-06-01");
-        let rb = pc.build_request(&original, &provider, "sk-ant-secret", &body, "trace-2");
+        let rb = pc
+            .build_request(&original, &provider, "sk-ant-secret", &body, "trace-2")
+            .expect("build request");
         let req = rb.build().expect("build request");
 
         assert_eq!(
@@ -608,7 +650,9 @@ mod tests {
         };
         let body = Bytes::from_static(b"{}");
         let original = header_with("/v1/chat/completions", "anthropic-version", "2023-06-01");
-        let rb = pc.build_request(&original, &provider, "sk-secret", &body, "trace-3");
+        let rb = pc
+            .build_request(&original, &provider, "sk-secret", &body, "trace-3")
+            .expect("build request");
         let req = rb.build().expect("build request");
 
         assert_eq!(

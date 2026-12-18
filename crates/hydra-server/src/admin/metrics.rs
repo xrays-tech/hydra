@@ -25,7 +25,8 @@
 //! | `hydra_invalidation_consumer_applied_id` | gauge | node | `cluster::events` consumer |
 //! | `hydra_invalidation_consumer_lag_events` | gauge | node | `cluster::events` consumer |
 //! | `hydra_invalidation_consumer_stalled_seconds` | gauge | node | `cluster::events` consumer (**the alerting signal**) |
-//! | `hydra_breaker_dead` | gauge | provider | breaker transitions |
+//! | `hydra_breaker_dead` | gauge | provider | aggregate host-or-pair dead |
+//! | `hydra_breaker_pair_dead` | gauge | provider, model | `(provider, model)` pair dead |
 //! | `hydra_breaker_state_transitions_total` | counter | provider, to | breaker `on_failure`/`on_success` |
 //! | `hydra_limit_rejected_total` | counter | tenant, role, dim | proxy `request_filter` (429). **`dim` is `count` or `tokens`** (measured 2026-09-30: the plural is the real value, so a rule written on `dim="token"` would never fire) |
 //! | `hydra_sni_host_mismatch_total` | counter | — | `tls::note_sni_host_mismatch` (W4b) |
@@ -135,6 +136,7 @@ struct Metrics {
     invalidation_consumer_stalled_seconds: IntGaugeVec,
     catalog_requests: IntCounterVec,
     breaker_dead: IntGaugeVec,
+    breaker_pair_dead: IntGaugeVec,
     breaker_transitions: IntCounterVec,
     limit_rejected: IntCounterVec,
     route_errors: IntCounterVec,
@@ -400,8 +402,14 @@ fn metrics() -> Option<&'static Metrics> {
             .ok()?,
             breaker_dead: register_int_gauge_vec!(
                 "hydra_breaker_dead",
-                "Dead-set indicator per provider (1=dead)",
+                "Dead-set indicator per provider (1=host or any pair dead)",
                 &["provider"]
+            )
+            .ok()?,
+            breaker_pair_dead: register_int_gauge_vec!(
+                "hydra_breaker_pair_dead",
+                "Dead pair indicator (1=this provider/model pair is dead)",
+                &["provider", "model"]
             )
             .ok()?,
             breaker_transitions: register_int_counter_vec!(
@@ -1084,6 +1092,35 @@ pub fn record_breaker_dead(provider: &str, val: i64) {
     if let Some(m) = metrics() {
         m.breaker_dead.with_label_values(&[provider]).set(val);
     }
+}
+
+/// Set `hydra_breaker_pair_dead{provider,model}` to `val`.
+pub fn record_breaker_pair_dead(provider: &str, model: &str, val: i64) {
+    if let Some(m) = metrics() {
+        m.breaker_pair_dead
+            .with_label_values(&[provider, model])
+            .set(val);
+    }
+}
+
+/// Current value of `hydra_breaker_dead{provider}` (tests / diagnostics).
+#[must_use]
+pub fn breaker_dead_value(provider: &str) -> i64 {
+    metrics()
+        .map(|m| m.breaker_dead.with_label_values(&[provider]).get())
+        .unwrap_or(0)
+}
+
+/// Current value of `hydra_breaker_pair_dead{provider,model}`.
+#[must_use]
+pub fn breaker_pair_dead_value(provider: &str, model: &str) -> i64 {
+    metrics()
+        .map(|m| {
+            m.breaker_pair_dead
+                .with_label_values(&[provider, model])
+                .get()
+        })
+        .unwrap_or(0)
 }
 
 /// Increment a breaker transition (`to` = "dead" | "alive").

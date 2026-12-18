@@ -1,7 +1,10 @@
-//! Circuit-breaker — pure state machine (consecutive failures → dead-set).
+//! Circuit-breaker — pure state machine (consecutive failures → dead-set) and
+//! the read contract the router depends on.
 //!
 //! This module owns **both** the read-only view the router depends on
 //! (`BreakerView`) and the pure state machine (`Breaker`) that transitions it.
+//! The server shell adds the host / `(provider, model)` pair split and
+//! concurrency; the router only sees [`DeadTier`].
 //!
 //! ## Purity / what lives where
 //!
@@ -22,14 +25,26 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// Read-only view over a circuit breaker's dead-set.
+/// Which dead scope holds a `(provider, model)` candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeadTier {
+    /// The whole provider is unreachable (DNS/TCP/TLS/refused). Excludes every
+    /// model served by that provider row.
+    Host,
+    /// Only this `(provider, model)` pair is dead. Sibling models stay routable.
+    Pair,
+}
+
+/// Read-only view over a circuit breaker's dead scopes.
 ///
 /// Required `Send + Sync` so the router can accept the server's
 /// `Arc<CircuitBreaker>` (DashMap-backed) without core depending on dashmap.
 pub trait BreakerView: Send + Sync {
-    /// Whether `provider_id` is currently considered dead (excluded from
-    /// candidates). Called on every routing decision.
-    fn is_dead(&self, provider_id: &str) -> bool;
+    /// Which scope (if any) excludes this candidate. `None` = routable.
+    ///
+    /// The host check must dominate the pair check: a host-dead provider is
+    /// dead for every model.
+    fn dead_tier(&self, provider_id: &str, model_key: &str) -> Option<DeadTier>;
 }
 
 /// Configuration for the pure breaker state machine.
@@ -116,7 +131,10 @@ impl Breaker {
 }
 
 impl BreakerView for Breaker {
-    fn is_dead(&self, provider_id: &str) -> bool {
-        Breaker::is_dead(self, provider_id)
+    fn dead_tier(&self, provider_id: &str, _model_key: &str) -> Option<DeadTier> {
+        // The pure state machine is provider-level; the server implements the
+        // pair tier. Keeping this mapping means core/router tests can use it as
+        // a host-only test double.
+        Breaker::is_dead(self, provider_id).then_some(DeadTier::Host)
     }
 }

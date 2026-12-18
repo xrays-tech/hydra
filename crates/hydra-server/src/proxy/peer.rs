@@ -114,7 +114,8 @@ mod dialability_tests {
     fn an_ipv6_endpoint_composes_a_url_reqwest_accepts() {
         for raw in ["http://[::1]:8080/x", "https://[fd00::1]:8443"] {
             let ep = parse_endpoint(raw).unwrap_or_else(|| panic!("{raw} must parse"));
-            let url = hydra_core::rewrite::rewrite_path("/v1/chat/completions", &ep);
+            let url =
+                hydra_core::rewrite::rewrite_path("/v1/chat/completions", &ep).expect("safe path");
             let parsed = reqwest::Url::parse(&url)
                 .unwrap_or_else(|e| panic!("{raw} ⇒ {url} must be a usable URL: {e}"));
             // `url`'s `host_str()` keeps the brackets for an IPv6 literal, so

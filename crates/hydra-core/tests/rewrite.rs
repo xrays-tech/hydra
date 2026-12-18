@@ -6,7 +6,7 @@
 //!
 //! See `dev-docs/waves/wave-1-pure-core.md` §3.8.
 
-use hydra_core::rewrite::{mask_key, rewrite_path, EndpointUrl};
+use hydra_core::rewrite::{mask_key, rewrite_path, validate_path, EndpointUrl, PathReject};
 use pretty_assertions::assert_eq;
 
 /// Build an `EndpointUrl` mirroring how the W2 loader parses a base URL:
@@ -27,7 +27,7 @@ fn endpoint(scheme: &str, host: &str, port: u16, path_prefix: &str) -> EndpointU
 #[test]
 fn rewrite_first_v1_split() {
     let ep = endpoint("https", "api.x.com", 443, "");
-    let out = rewrite_path("/foo/v1/chat", &ep);
+    let out = rewrite_path("/foo/v1/chat", &ep).expect("safe path");
     assert_eq!(out, "https://api.x.com/v1/chat");
     // Also assert the tail slice semantics: only from the first `/v1` onward.
     assert!(out.ends_with("/v1/chat"));
@@ -39,7 +39,7 @@ fn rewrite_first_v1_split() {
 #[test]
 fn rewrite_endpoint_with_prefix() {
     let ep = endpoint("https", "gw.x.com", 443, "/llm");
-    let out = rewrite_path("/foo/v1/chat", &ep);
+    let out = rewrite_path("/foo/v1/chat", &ep).expect("safe path");
     assert_eq!(out, "https://gw.x.com/llm/v1/chat");
 }
 
@@ -47,11 +47,14 @@ fn rewrite_endpoint_with_prefix() {
 #[test]
 fn rewrite_no_v1_passthrough() {
     let ep = endpoint("https", "api.x.com", 443, "");
-    assert_eq!(rewrite_path("/foo/bar", &ep), "https://api.x.com/foo/bar");
+    assert_eq!(
+        rewrite_path("/foo/bar", &ep).expect("safe path"),
+        "https://api.x.com/foo/bar"
+    );
     // With a prefix too.
     let ep2 = endpoint("https", "gw.x.com", 443, "/llm");
     assert_eq!(
-        rewrite_path("/foo/bar", &ep2),
+        rewrite_path("/foo/bar", &ep2).expect("safe path"),
         "https://gw.x.com/llm/foo/bar"
     );
 }
@@ -60,11 +63,14 @@ fn rewrite_no_v1_passthrough() {
 #[test]
 fn rewrite_multiple_v1_uses_first() {
     let ep = endpoint("https", "x.com", 443, "");
-    assert_eq!(rewrite_path("/v1/a/v1/b", &ep), "https://x.com/v1/a/v1/b");
+    assert_eq!(
+        rewrite_path("/v1/a/v1/b", &ep).expect("safe path"),
+        "https://x.com/v1/a/v1/b"
+    );
     // First match is not at index 0 here either.
     let ep2 = endpoint("https", "x.com", 443, "");
     assert_eq!(
-        rewrite_path("/pre/v1/mid/v1/end", &ep2),
+        rewrite_path("/pre/v1/mid/v1/end", &ep2).expect("safe path"),
         "https://x.com/v1/mid/v1/end"
     );
 }
@@ -73,7 +79,10 @@ fn rewrite_multiple_v1_uses_first() {
 #[test]
 fn rewrite_v1_at_tail() {
     let ep = endpoint("https", "api.x.com", 443, "");
-    assert_eq!(rewrite_path("/foo/v1", &ep), "https://api.x.com/v1");
+    assert_eq!(
+        rewrite_path("/foo/v1", &ep).expect("safe path"),
+        "https://api.x.com/v1"
+    );
 }
 
 /// http scheme with its default port (80) is omitted, https default (443) is
@@ -82,26 +91,80 @@ fn rewrite_v1_at_tail() {
 fn rewrite_port_rendering() {
     // https default omitted.
     assert_eq!(
-        rewrite_path("/v1/c", &endpoint("https", "a.io", 443, "")),
+        rewrite_path("/v1/c", &endpoint("https", "a.io", 443, "")).expect("safe path"),
         "https://a.io/v1/c"
     );
     // http default omitted.
     assert_eq!(
-        rewrite_path("/v1/c", &endpoint("http", "a.io", 80, "")),
+        rewrite_path("/v1/c", &endpoint("http", "a.io", 80, "")).expect("safe path"),
         "http://a.io/v1/c"
     );
     // Non-default ports are shown.
     assert_eq!(
-        rewrite_path("/v1/c", &endpoint("https", "a.io", 8443, "")),
+        rewrite_path("/v1/c", &endpoint("https", "a.io", 8443, "")).expect("safe path"),
         "https://a.io:8443/v1/c"
     );
     assert_eq!(
-        rewrite_path("/v1/c", &endpoint("http", "a.io", 8080, "")),
+        rewrite_path("/v1/c", &endpoint("http", "a.io", 8080, "")).expect("safe path"),
         "http://a.io:8080/v1/c"
     );
 }
 
 // --- mask_key ---------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Audit P0-5 — path traversal must be rejected, not rewritten.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rewrite_path_rejects_dot_segments() {
+    let ep = endpoint("https", "api.example.com", 443, "/base");
+    assert_eq!(
+        rewrite_path("/v1/../../admin/evil", &ep),
+        Err(PathReject::Traversal)
+    );
+    assert_eq!(rewrite_path("/v1/./chat", &ep), Err(PathReject::Traversal));
+}
+
+#[test]
+fn rewrite_path_rejects_encoded_dot_segments() {
+    let ep = endpoint("https", "api.example.com", 443, "/base");
+    for path in [
+        "/v1/%2e%2e/admin",
+        "/v1/%2E%2E/admin",
+        "/v1/a%2fb",
+        "/v1/a%5Cb",
+    ] {
+        assert_eq!(
+            rewrite_path(path, &ep),
+            Err(PathReject::Traversal),
+            "path {path} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn rewrite_path_rejects_malformed_paths() {
+    let ep = endpoint("https", "api.example.com", 443, "");
+    assert_eq!(rewrite_path("/v1/a b", &ep), Err(PathReject::Malformed));
+    assert_eq!(rewrite_path("/v1/a\\b", &ep), Err(PathReject::Malformed));
+    assert_eq!(rewrite_path("/v1/a\u{7f}", &ep), Err(PathReject::Malformed));
+}
+
+#[test]
+fn rewrite_path_keeps_ordinary_paths() {
+    let ep = endpoint("https", "api.example.com", 443, "/base");
+    assert_eq!(
+        rewrite_path("/v1/chat/completions", &ep).expect("safe"),
+        "https://api.example.com/base/v1/chat/completions"
+    );
+    assert_eq!(
+        rewrite_path("/v1/models/gpt-4%20turbo", &ep).expect("safe"),
+        "https://api.example.com/base/v1/models/gpt-4%20turbo"
+    );
+    assert!(validate_path("/v1/ok").is_ok());
+    assert_eq!(validate_path("/v1/%2fetc"), Err(PathReject::Traversal));
+}
 
 /// Short keys (< 6 chars) are fully masked; never panics, never OOB.
 #[test]
@@ -321,7 +384,7 @@ fn every_accepted_endpoint_composes_a_dialable_url() {
         "http://host.internal:80",
     ] {
         let ep = EndpointUrl::parse(raw).unwrap_or_else(|| panic!("{raw} must parse"));
-        let url = rewrite_path("/v1/chat/completions", &ep);
+        let url = rewrite_path("/v1/chat/completions", &ep).expect("safe path");
         // `hydra-core` has a dependency firewall (no reqwest/url), so the shape
         // is asserted here and the "a real URL parser accepts it" half lives in
         // `hydra-server` (`proxy::peer::tests`, which has reqwest).

@@ -195,3 +195,61 @@ fn breaker_unknown_provider_not_dead() {
     let b = breaker(3);
     assert!(!b.is_dead("never-seen"));
 }
+
+#[test]
+fn pair_dead_hides_only_that_model_from_routing() {
+    use hydra_core::breaker::DeadTier;
+
+    struct PairView {
+        host_dead: bool,
+        pair_dead_model: Option<&'static str>,
+    }
+    impl BreakerView for PairView {
+        fn dead_tier(&self, _provider_id: &str, model_key: &str) -> Option<DeadTier> {
+            if self.host_dead {
+                Some(DeadTier::Host)
+            } else if self.pair_dead_model == Some(model_key) {
+                Some(DeadTier::Pair)
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut cfg = ConfigData::default();
+    cfg.providers.insert("p1".into(), provider("p1", 1));
+    cfg.provider_keys.insert("p1".into(), vec!["sk-1".into()]);
+    for m in ["m1", "m2"] {
+        cfg.models_by_key.insert(
+            m.into(),
+            vec![ModelProvider {
+                provider_id: "p1".into(),
+                weight: 1,
+            }],
+        );
+    }
+    cfg.tenant_providers
+        .insert("t_acme".into(), HashSet::from(["p1".into()]));
+    cfg.tenant_models
+        .insert("t_acme".into(), HashSet::from(["m1".into(), "m2".into()]));
+    let t = tenant();
+
+    // A dead pair excludes only its own model; sibling stays routable.
+    let pair = PairView {
+        host_dead: false,
+        pair_dead_model: Some("m1"),
+    };
+    assert_eq!(
+        resolve(&cfg, &pair, &t, "m1").expect_err("m1 pair dead"),
+        hydra_core::model::RouteError::NoAvailableProvider
+    );
+    assert!(resolve(&cfg, &pair, &t, "m2").is_ok(), "m2 stays routable");
+
+    // A dead host excludes every model.
+    let host = PairView {
+        host_dead: true,
+        pair_dead_model: None,
+    };
+    assert!(resolve(&cfg, &host, &t, "m1").is_err());
+    assert!(resolve(&cfg, &host, &t, "m2").is_err());
+}

@@ -1291,7 +1291,7 @@ pub(super) async fn tenant_model_catalog(
             // the existence guard above (Provider.weight), never bare-indexed.
             // `weight > 0` = routable by weight (0 = deliberate soft-disable,
             // < 0 = invalid; both are "not online" for the catalog).
-            let online = !state.breaker.is_dead(pid)
+            let online = state.breaker.dead_tier(pid, model_key).is_none()
                 && p.weight > 0
                 && snap
                     .provider_keys
@@ -1458,35 +1458,71 @@ pub(super) async fn limit_role_item(
 // ===========================================================================
 
 #[derive(Serialize)]
+struct DeadPair {
+    provider_id: String,
+    model_key: String,
+}
+
+#[derive(Serialize)]
 struct BreakerList {
     dead: Vec<String>,
+    host_dead: Vec<String>,
+    dead_pairs: Vec<DeadPair>,
 }
 
 #[derive(Serialize)]
 struct BreakerReset {
     reset: String,
     was_dead: bool,
+    was_local_dead: bool,
+    was_cluster_dead: bool,
+    was_pair_dead: bool,
     dead: Vec<String>,
+    dead_pairs: Vec<DeadPair>,
 }
 
 pub(super) fn breaker_list(state: &AdminState) -> Resp {
+    let dead_pairs = state
+        .breaker
+        .dead_pairs()
+        .into_iter()
+        .map(|(provider_id, model_key)| DeadPair {
+            provider_id,
+            model_key,
+        })
+        .collect();
     ok_json(
         200,
         &BreakerList {
             dead: state.breaker.dead_providers(),
+            host_dead: state.breaker.host_dead_providers(),
+            dead_pairs,
         },
     )
 }
 
 pub(super) fn breaker_reset(state: &AdminState, id: &str) -> Resp {
     let was_dead = state.breaker.is_dead(id);
-    state.breaker.on_success(id);
+    let outcome = state.breaker.force_revive(id);
+    let dead_pairs = state
+        .breaker
+        .dead_pairs()
+        .into_iter()
+        .map(|(provider_id, model_key)| DeadPair {
+            provider_id,
+            model_key,
+        })
+        .collect();
     ok_json(
         200,
         &BreakerReset {
             reset: id.to_string(),
             was_dead,
+            was_local_dead: outcome.was_local_dead,
+            was_cluster_dead: outcome.was_cluster_dead,
+            was_pair_dead: outcome.was_pair_dead,
             dead: state.breaker.dead_providers(),
+            dead_pairs,
         },
     )
 }

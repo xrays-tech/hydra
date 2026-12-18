@@ -5,6 +5,7 @@ Entries are workspace records, not authoritative runtime decisions.
 
 | Date | Kind | Path | Title |
 | --- | --- | --- | --- |
+| 2026-12-18 | plan | dev-docs/aegis/plans/2026-12-18-dogress2-core-flow-backport.md | dogress2 核心流程改进回灌（A1–A8：SSE usage、admission CAS、path guard、trace id、breaker host/pair、probe、413） |
 | 2026-08-21 | plan | dev-docs/aegis/plans/2026-08-21-key-prefix-binding.md | api-key 前缀绑定路由闸门（Key Prefix Binding Gate） |
 | 2026-08-26 | doc | dev-docs/cluster.md | 集群模式（Cluster Mode）：**2026-11-10 改写为共享关系数据库控制面**（无 raft/leader；写锁 + `config_revision` + Redis 扇出/轮询）。原描述（Redis 租约 HA + 快照控制面）已由 ADR-0001→ADR-0004 取代 |
 | 2026-08-26 | doc | dev-docs/design.md | 主设计文档 §20 集群模式章节（概述 + 与既有章节的索引） |

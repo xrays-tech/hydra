@@ -135,7 +135,7 @@ impl RequestContext {
             scanner: UsageScanner::new(hydra_core::model::ProviderKind::Generic),
             usage: None,
             route_error: None,
-            trace_id: crate::proxy::new_trace_id(),
+            trace_id: crate::trace_id::new_trace_id(),
             #[cfg(feature = "proxy")]
             tenant_api_endpoint: None,
         }

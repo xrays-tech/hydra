@@ -1,47 +1,49 @@
-//! Concurrent circuit-breaker shell over the pure [`hydra_core::Breaker`]
-//! state machine (design §8.4 / wave-4 §1).
+//! Concurrent circuit-breaker shell over the host / `(provider, model)` dead
+//! scopes (design §8.4 / wave-4 §1).
 //!
-//! [`CircuitBreaker`] wraps the per-provider failure counter + dead-set in a
-//! `DashMap`/`DashSet` so the hot path (`is_dead` from `router::resolve`) is
-//! lock-free. It implements [`hydra_core::breaker::BreakerView`] so the pure
-//! router can call it without depending on `dashmap`.
+//! [`CircuitBreaker`] keeps lock-free host and pair dead-sets plus separate
+//! consecutive-failure counters. It implements [`hydra_core::breaker::BreakerView`]
+//! so the pure router can call `dead_tier` without depending on `dashmap`.
 //!
 //! A background [`probe_task`] periodically revives dead providers by issuing a
-//! real HTTP `GET {endpoint}/v1/models` (falling back to a TCP connect). Both
-//! are real I/O — never a mock of our own logic (dev-plan §1 铁律 2).
+//! real HTTP `GET {endpoint}/v1/models`; only a connect-class error may use the
+//! bounded TCP fallback. Both are real I/O — never a mock of our own logic.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::DashSet;
-use hydra_core::breaker::{BreakerConfig, BreakerView};
+use hydra_core::breaker::{BreakerConfig, BreakerView, DeadTier};
 use tracing::{debug, info, warn};
 
 /// Cluster-vote hook type (P4): fired on local trip / revive.
 pub type ClusterHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Concurrent circuit-breaker: lock-free dead-set + per-provider consecutive
-/// failure counts (design §8.4).
-///
-/// The transition rules live in [`hydra_core::breaker::Breaker`]; this shell
-/// only adds concurrency. `on_failure` increments the count and, on reaching
-/// the threshold, inserts into the dead-set; `on_success` clears both. The
-/// probe task (see [`probe_task`]) calls `on_success` to recover a dead
-/// provider after a real HTTP/TCP probe succeeds.
+/// Result of an operator-triggered force revive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReviveOutcome {
+    pub was_local_dead: bool,
+    pub was_cluster_dead: bool,
+    pub was_pair_dead: bool,
+}
+
+/// Concurrent circuit-breaker: lock-free dead scopes + consecutive failure
+/// counters. Host death excludes every model of a provider; pair death excludes
+/// only one `(provider, model)` pair.
 pub struct CircuitBreaker {
-    /// Locally-tripped providers (this node's own consecutive failures).
+    /// Locally-tripped host scopes (this node's own consecutive failures).
     dead: DashSet<String>,
-    /// Cluster-wide dead providers (shared votes, synced from Redis, P4).
+    /// Cluster-wide host scopes (shared votes, synced from Redis, P4).
     cluster_dead: DashSet<String>,
+    /// Locally-tripped `(provider -> models)` pair scopes.
+    pair_dead: DashMap<String, DashSet<String>>,
     fails: DashMap<String, u32>,
+    pair_fails: DashMap<(String, String), u32>,
     threshold: u32,
-    /// Optional hook fired when a provider enters the local dead-set (the
-    /// cluster votes it dead, P4). Sync `Fn`; async work is spawned by the
-    /// hook body.
+    /// Optional hook fired when a provider enters the local host dead-set.
     on_trip: Option<ClusterHook>,
-    /// Optional hook fired when a provider is revived locally (the node's
-    /// vote is withdrawn, P4).
+    /// Optional hook fired when a provider is revived locally (vote withdraw).
     on_revive: Option<ClusterHook>,
 }
 
@@ -54,7 +56,9 @@ impl CircuitBreaker {
         Self {
             dead: DashSet::new(),
             cluster_dead: DashSet::new(),
+            pair_dead: DashMap::new(),
             fails: DashMap::new(),
+            pair_fails: DashMap::new(),
             threshold: cfg.threshold,
             on_trip: None,
             on_revive: None,
@@ -71,28 +75,55 @@ impl CircuitBreaker {
         self.on_revive = on_revive;
     }
 
-    /// Reconcile the cluster-wide dead set from the shared votes (P4):
-    /// providers with a live cluster vote are excluded from candidates even
-    /// before this node trips locally. Providers whose votes lapsed are
-    /// removed.
+    /// Recompute the aggregate `hydra_breaker_dead{provider}` gauge.
+    fn refresh_provider_gauges(&self, provider_id: &str) {
+        let host = self.dead.contains(provider_id) || self.cluster_dead.contains(provider_id);
+        let pair = self
+            .pair_dead
+            .get(provider_id)
+            .is_some_and(|set| !set.is_empty());
+        crate::admin::metrics::record_breaker_dead(provider_id, i64::from(host || pair));
+    }
+
+    /// Reconcile the cluster-wide host dead set from the shared votes (P4).
     pub fn apply_cluster_dead(&self, providers: &std::collections::HashSet<String>) {
-        self.cluster_dead.retain(|p| providers.contains(p));
+        let mut removed = Vec::new();
+        self.cluster_dead.retain(|p| {
+            let keep = providers.contains(p);
+            if !keep {
+                removed.push(p.clone());
+            }
+            keep
+        });
+        for p in removed {
+            self.refresh_provider_gauges(&p);
+        }
         for p in providers {
             if !self.cluster_dead.contains(p) {
                 self.cluster_dead.insert(p.clone());
-                crate::admin::metrics::record_breaker_dead(p, 1);
+                self.refresh_provider_gauges(p);
             }
         }
     }
 
-    /// Number of consecutive failures recorded for `provider_id` (0 if unseen).
+    /// Number of consecutive host failures recorded for `provider_id` (0 if unseen).
     #[must_use]
     pub fn fail_count(&self, provider_id: &str) -> u32 {
         self.fails.get(provider_id).map(|v| *v).unwrap_or(0)
     }
 
-    /// Record a failure for `provider_id`. Once the **consecutive** failure
-    /// count reaches the threshold, the provider enters the dead-set (§8.4).
+    /// Number of consecutive pair failures recorded for `(provider, model)`.
+    #[must_use]
+    pub fn pair_fail_count(&self, provider_id: &str, model_key: &str) -> u32 {
+        self.pair_fails
+            .get(&(provider_id.to_string(), model_key.to_string()))
+            .map(|v| *v)
+            .unwrap_or(0)
+    }
+
+    /// Record a host-scope failure (connect-class/DNS/TCP/TLS). Once the
+    /// consecutive count reaches the threshold the whole provider enters the
+    /// dead-set (§8.4).
     pub fn on_failure(&self, provider_id: &str) {
         let mut entry = self.fails.entry(provider_id.to_string()).or_insert(0);
         *entry += 1;
@@ -101,16 +132,14 @@ impl CircuitBreaker {
         if count >= self.threshold {
             if !self.dead.contains(provider_id) {
                 self.dead.insert(provider_id.to_string());
-                // Metrics (§17): breaker just went dead.
-                crate::admin::metrics::record_breaker_dead(provider_id, 1);
+                self.refresh_provider_gauges(provider_id);
                 crate::admin::metrics::record_breaker_transition(provider_id, "dead");
                 warn!(
                     provider = provider_id,
                     consecutive_failures = count,
                     threshold = self.threshold,
-                    "circuit breaker OPENED for provider"
+                    "circuit breaker OPENED for provider host"
                 );
-                // Cluster vote (P4): tell every node this provider is dead.
                 if let Some(hook) = &self.on_trip {
                     hook(provider_id);
                 }
@@ -119,71 +148,284 @@ impl CircuitBreaker {
             debug!(
                 provider = provider_id,
                 consecutive_failures = count,
-                "breaker failure recorded"
+                "breaker host failure recorded"
             );
         }
     }
 
-    /// Record a success for `provider_id`: resets its consecutive-failure
-    /// counter and removes it from the dead-set (consecutive semantics — a
-    /// single success resets the streak). The probe task calls this on a
-    /// successful probe to recover a provider.
-    pub fn on_success(&self, provider_id: &str) {
+    /// Record a pair-scope failure (HTTP 5xx / upstream transient failure for one
+    /// model). Only this `(provider, model)` pair is excluded.
+    pub fn on_pair_failure(&self, provider_id: &str, model_key: &str) {
+        let key = (provider_id.to_string(), model_key.to_string());
+        let count = {
+            let mut entry = self.pair_fails.entry(key).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        if count >= self.threshold {
+            let newly = self
+                .pair_dead
+                .entry(provider_id.to_string())
+                .or_default()
+                .insert(model_key.to_string());
+            if newly {
+                crate::admin::metrics::record_breaker_pair_dead(provider_id, model_key, 1);
+                self.refresh_provider_gauges(provider_id);
+                crate::admin::metrics::record_breaker_transition(provider_id, "dead");
+                warn!(
+                    provider = provider_id,
+                    model = model_key,
+                    consecutive_failures = count,
+                    threshold = self.threshold,
+                    "circuit breaker OPENED for provider/model pair"
+                );
+            }
+        } else {
+            debug!(
+                provider = provider_id,
+                model = model_key,
+                consecutive_failures = count,
+                "breaker pair failure recorded"
+            );
+        }
+    }
+
+    /// Record a completed successful response for `(provider, model)`: clear
+    /// the pair streak and the host streak; revive the local host if it was dead.
+    pub fn on_success_for(&self, provider_id: &str, model_key: &str) {
         self.fails.remove(provider_id);
-        if self.dead.remove(provider_id).is_some() {
-            // Metrics (§17): breaker just revived.
-            crate::admin::metrics::record_breaker_dead(provider_id, 0);
+        let was_local = self.dead.remove(provider_id).is_some();
+        self.pair_fails
+            .remove(&(provider_id.to_string(), model_key.to_string()));
+        let pair_removed = self
+            .pair_dead
+            .get(provider_id)
+            .is_some_and(|set| set.remove(model_key).is_some());
+        if pair_removed {
+            crate::admin::metrics::record_breaker_pair_dead(provider_id, model_key, 0);
+        }
+        self.refresh_provider_gauges(provider_id);
+        if was_local {
             crate::admin::metrics::record_breaker_transition(provider_id, "alive");
             info!(
                 provider = provider_id,
-                "circuit breaker CLOSED (provider revived)"
+                "circuit breaker CLOSED (provider host revived)"
             );
-            // Withdraw the cluster vote (P4).
             if let Some(hook) = &self.on_revive {
                 hook(provider_id);
             }
         }
     }
 
-    /// Whether `provider_id` is currently dead (excluded from candidates):
-    /// locally tripped OR voted dead cluster-wide (P4).
+    /// Record a success for the whole provider (probe success / legacy): clears
+    /// the local host streak and every pair of this provider.
+    pub fn on_success(&self, provider_id: &str) {
+        self.fails.remove(provider_id);
+        let was_local = self.dead.remove(provider_id).is_some();
+        if let Some((_, set)) = self.pair_dead.remove(provider_id) {
+            for m in set.iter() {
+                crate::admin::metrics::record_breaker_pair_dead(provider_id, &m, 0);
+            }
+        }
+        self.pair_fails
+            .retain(|(p, _), _| p.as_str() != provider_id);
+        self.refresh_provider_gauges(provider_id);
+        if was_local {
+            crate::admin::metrics::record_breaker_transition(provider_id, "alive");
+            info!(
+                provider = provider_id,
+                "circuit breaker CLOSED (provider revived)"
+            );
+            if let Some(hook) = &self.on_revive {
+                hook(provider_id);
+            }
+        }
+    }
+
+    /// Operator reset: clear local host dead, cluster dead, every pair and all
+    /// counters. Fires the revive hook unconditionally (vote withdrawal is
+    /// idempotent) so a cluster-only dead provider also withdraws this node's
+    /// stale vote.
+    pub fn force_revive(&self, provider_id: &str) -> ReviveOutcome {
+        let was_local_dead = self.dead.remove(provider_id).is_some();
+        let was_cluster_dead = self.cluster_dead.remove(provider_id).is_some();
+        let mut was_pair_dead = false;
+        if let Some((_, set)) = self.pair_dead.remove(provider_id) {
+            for m in set.iter() {
+                was_pair_dead = true;
+                crate::admin::metrics::record_breaker_pair_dead(provider_id, &m, 0);
+            }
+        }
+        self.fails.remove(provider_id);
+        self.pair_fails
+            .retain(|(p, _), _| p.as_str() != provider_id);
+        self.refresh_provider_gauges(provider_id);
+        if was_local_dead || was_cluster_dead || was_pair_dead {
+            crate::admin::metrics::record_breaker_transition(provider_id, "alive");
+        }
+        if let Some(hook) = &self.on_revive {
+            hook(provider_id);
+        }
+        ReviveOutcome {
+            was_local_dead,
+            was_cluster_dead,
+            was_pair_dead,
+        }
+    }
+
+    /// Which scope excludes `(provider_id, model_key)`. Host dominates pair.
+    #[must_use]
+    pub fn dead_tier(&self, provider_id: &str, model_key: &str) -> Option<DeadTier> {
+        if self.dead.contains(provider_id) || self.cluster_dead.contains(provider_id) {
+            return Some(DeadTier::Host);
+        }
+        if self
+            .pair_dead
+            .get(provider_id)
+            .is_some_and(|set| set.contains(model_key))
+        {
+            return Some(DeadTier::Pair);
+        }
+        None
+    }
+
+    /// Whether `provider_id` has any dead scope (host or any pair). This is the
+    /// provider-level aggregate used by admin/health/probe code; routing uses
+    /// [`Self::dead_tier`].
     #[must_use]
     pub fn is_dead(&self, provider_id: &str) -> bool {
-        self.dead.contains(provider_id) || self.cluster_dead.contains(provider_id)
+        self.dead.contains(provider_id)
+            || self.cluster_dead.contains(provider_id)
+            || self
+                .pair_dead
+                .get(provider_id)
+                .is_some_and(|set| !set.is_empty())
     }
 
-    /// The LOCALLY-tripped providers only (the node's own votes; the cluster
-    /// heartbeat must re-vote based on this, not on the cluster view — else a
-    /// single vote would keep itself alive forever).
+    /// The LOCALLY-tripped host providers only (the node's own votes; the
+    /// cluster heartbeat re-votes based on this, not on the cluster view — else
+    /// a single vote would keep itself alive forever). Pair state is node-local
+    /// and never voted.
     #[must_use]
     pub fn locally_dead_providers(&self) -> Vec<String> {
-        self.dead.iter().map(|v| v.clone()).collect()
+        let mut out: Vec<String> = self.dead.iter().map(|v| v.clone()).collect();
+        out.sort();
+        out
     }
 
-    /// Snapshot of the dead-set (local ∪ cluster, for introspection / probes).
+    /// Host-dead providers (local ∪ cluster), sorted.
     #[must_use]
-    pub fn dead_providers(&self) -> Vec<String> {
+    pub fn host_dead_providers(&self) -> Vec<String> {
         let mut out: Vec<String> = self.dead.iter().map(|v| v.clone()).collect();
         for p in self.cluster_dead.iter() {
             if !out.contains(&*p) {
                 out.push(p.clone());
             }
         }
+        out.sort();
         out
     }
 
-    /// Remove breaker entries for providers no longer in the config (called on
-    /// reload by the shell to prune deleted providers, §8.4).
-    pub fn prune_to(&self, live_provider_ids: &std::collections::HashSet<String>) {
-        self.dead.retain(|p| live_provider_ids.contains(p));
-        self.cluster_dead.retain(|p| live_provider_ids.contains(p));
-        self.fails.retain(|p, _| live_provider_ids.contains(p));
+    /// Every dead `(provider, model)` pair, sorted.
+    #[must_use]
+    pub fn dead_pairs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for entry in self.pair_dead.iter() {
+            for model in entry.value().iter() {
+                out.push((entry.key().clone(), model.clone()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Snapshot of the aggregate dead-set (host local ∪ cluster ∪ providers with
+    /// any dead pair), sorted.
+    #[must_use]
+    pub fn dead_providers(&self) -> Vec<String> {
+        let mut out = self.host_dead_providers();
+        for entry in self.pair_dead.iter() {
+            if !entry.value().is_empty() && !out.contains(entry.key()) {
+                out.push(entry.key().clone());
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Remove breaker entries for providers/models no longer in the config
+    /// (called on every snapshot swap, §8.4), lowering the affected gauges.
+    pub fn prune_to(
+        &self,
+        live_provider_ids: &std::collections::HashSet<String>,
+        live_pairs: Option<&std::collections::HashSet<(String, String)>>,
+    ) {
+        let mut touched = std::collections::HashSet::new();
+        let prune_host =
+            |set: &DashSet<String>, touched: &mut std::collections::HashSet<String>| {
+                let removed: Vec<String> = set
+                    .iter()
+                    .filter(|p| !live_provider_ids.contains(p.as_str()))
+                    .map(|p| p.clone())
+                    .collect();
+                for p in removed {
+                    set.remove(&p);
+                    touched.insert(p);
+                }
+            };
+        prune_host(&self.dead, &mut touched);
+        prune_host(&self.cluster_dead, &mut touched);
+        self.fails
+            .retain(|p, _| live_provider_ids.contains(p.as_str()));
+
+        // Pair scopes of deleted providers always go; individual pairs are
+        // pruned when the caller has the full live pair set.
+        let dead_providers: Vec<String> = self.pair_dead.iter().map(|e| e.key().clone()).collect();
+        for p in dead_providers {
+            if !live_provider_ids.contains(&p) {
+                if let Some((_, set)) = self.pair_dead.remove(&p) {
+                    for m in set.iter() {
+                        crate::admin::metrics::record_breaker_pair_dead(&p, &m, 0);
+                    }
+                }
+                self.pair_fails.retain(|(pid, _), _| pid != &p);
+                touched.insert(p);
+                continue;
+            }
+            if let Some(pairs) = live_pairs {
+                let mut removed = Vec::new();
+                if let Some(set) = self.pair_dead.get(&p) {
+                    set.retain(|m| {
+                        let keep = pairs.contains(&(p.clone(), m.clone()));
+                        if !keep {
+                            removed.push(m.clone());
+                        }
+                        keep
+                    });
+                }
+                for m in removed {
+                    crate::admin::metrics::record_breaker_pair_dead(&p, &m, 0);
+                    touched.insert(p.clone());
+                }
+            }
+        }
+        if let Some(pairs) = live_pairs {
+            self.pair_fails.retain(|(p, m), _| {
+                live_provider_ids.contains(p) && pairs.contains(&(p.clone(), m.clone()))
+            });
+        } else {
+            self.pair_fails
+                .retain(|(p, _), _| live_provider_ids.contains(p));
+        }
+        for p in touched {
+            self.refresh_provider_gauges(&p);
+        }
     }
 }
 
 impl BreakerView for CircuitBreaker {
-    fn is_dead(&self, provider_id: &str) -> bool {
-        CircuitBreaker::is_dead(self, provider_id)
+    fn dead_tier(&self, provider_id: &str, model_key: &str) -> Option<DeadTier> {
+        CircuitBreaker::dead_tier(self, provider_id, model_key)
     }
 }
 
@@ -197,8 +439,8 @@ impl BreakerView for CircuitBreaker {
 
 /// Spawn a background task that periodically probes dead providers and revives
 /// the ones that respond. Uses a real HTTP `GET {endpoint}/v1/models` with a
-/// short timeout, falling back to a plain TCP connect probe when the HTTP probe
-/// cannot be built (no reqwest at this layer would be ideal, but the proxy
+/// short timeout, with a bounded plain TCP connect fallback only for a
+/// connect-class HTTP error (no reqwest at this layer would be ideal, but the proxy
 /// module already depends on reqwest via the `http-client` feature under
 /// `server`). The endpoint map is read from the snapshot each tick so reloads
 /// take effect without restarting the task.
@@ -260,26 +502,21 @@ pub async fn probe_task(
 }
 
 /// One probe: `GET {endpoint}/v1/models`, success on any HTTP response whose
-/// status is not a connection-level failure (i.e. the upstream answered — even
-/// a 401 means the host is alive). Falls back to a TCP connect on reqwest
-/// errors. Real I/O only; no mocks.
+/// status is below 500. A timeout is NOT a revive: the upstream accepted the
+/// HTTP request but did not answer, so a bare TCP connect succeeding proves
+/// nothing. Only a connect-class error may use the bounded TCP fallback.
 async fn probe_one(client: &reqwest::Client, endpoint: &str) -> bool {
     let url = format!("{}/v1/models", endpoint.trim_end_matches('/'));
     match client.get(&url).send().await {
-        // Only a healthy response revives the provider. A 5xx (or anything
-        // >= 500) means the upstream is still failing — reviving on any
-        // response made a 500-ing provider flap: trip → probe "revives" it
-        // seconds later → 5 more failures → trip again.
         Ok(resp) => resp.status().as_u16() < 500,
-        Err(_) => {
-            // HTTP probe failed — try a bare TCP connect as a last resort.
-            tcp_probe(endpoint).await
-        }
+        Err(e) if e.is_connect() && !e.is_timeout() => tcp_probe(endpoint).await,
+        Err(_) => false,
     }
 }
 
 /// Bare TCP connect probe: parse host:port out of the endpoint and try to open
-/// a connection. Real socket I/O.
+/// a connection, bounded so a SYN-blackholed host cannot stall the single probe
+/// task. Real socket I/O.
 async fn tcp_probe(endpoint: &str) -> bool {
     let stripped = endpoint
         .strip_prefix("https://")
@@ -294,7 +531,10 @@ async fn tcp_probe(endpoint: &str) -> bool {
             format!("{authority}:{port}")
         }
     };
-    tokio::net::TcpStream::connect(addr).await.is_ok()
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
 }
 
 #[cfg(test)]
@@ -339,8 +579,8 @@ mod tests {
         let b = Arc::new(CircuitBreaker::new(BreakerConfig::new(1)));
         b.on_failure("p1");
         let view: &dyn BreakerView = b.as_ref();
-        assert!(view.is_dead("p1"));
-        assert!(!view.is_dead("p2"));
+        assert_eq!(view.dead_tier("p1", "m"), Some(DeadTier::Host));
+        assert_eq!(view.dead_tier("p2", "m"), None);
     }
 
     #[test]
@@ -351,8 +591,187 @@ mod tests {
         b.on_failure("live");
         let mut live = HashSet::new();
         live.insert("live".to_string());
-        b.prune_to(&live);
+        b.prune_to(&live, None);
         assert!(b.fail_count("gone") == 0);
         assert!(b.fail_count("live") == 1);
+    }
+
+    #[test]
+    fn pair_failure_isolates_sibling_models() {
+        let b = CircuitBreaker::new(BreakerConfig::new(1));
+        b.on_pair_failure("p1", "m1");
+        assert_eq!(b.dead_tier("p1", "m1"), Some(DeadTier::Pair));
+        assert_eq!(b.dead_tier("p1", "m2"), None);
+        assert!(
+            b.is_dead("p1"),
+            "aggregate provider view sees the dead pair"
+        );
+        assert!(b.locally_dead_providers().is_empty(), "pair is not voted");
+        assert_eq!(b.dead_pairs(), vec![("p1".to_string(), "m1".to_string())]);
+        b.on_success_for("p1", "m1");
+        assert_eq!(b.dead_tier("p1", "m1"), None);
+        assert!(!b.is_dead("p1"));
+    }
+
+    #[test]
+    fn host_failure_dominates_every_model() {
+        let b = CircuitBreaker::new(BreakerConfig::new(1));
+        b.on_failure("p1");
+        assert_eq!(b.dead_tier("p1", "m1"), Some(DeadTier::Host));
+        assert_eq!(b.dead_tier("p1", "m2"), Some(DeadTier::Host));
+        assert_eq!(
+            b.locally_dead_providers(),
+            vec!["p1".to_string()],
+            "host death is the only scope voted to the cluster"
+        );
+    }
+
+    #[test]
+    fn force_revive_clears_host_cluster_and_pairs() {
+        let b = CircuitBreaker::new(BreakerConfig::new(1));
+        b.on_failure("p1");
+        b.on_pair_failure("p1", "m1");
+        b.apply_cluster_dead(&std::collections::HashSet::from(["p1".to_string()]));
+        let out = b.force_revive("p1");
+        assert!(out.was_local_dead);
+        assert!(out.was_cluster_dead);
+        assert!(out.was_pair_dead);
+        assert_eq!(b.dead_tier("p1", "m1"), None);
+        assert!(!b.is_dead("p1"));
+        assert_eq!(b.fail_count("p1"), 0);
+        assert_eq!(b.pair_fail_count("p1", "m1"), 0);
+    }
+
+    #[test]
+    fn prune_removes_deleted_models_and_providers() {
+        use std::collections::HashSet;
+        let b = CircuitBreaker::new(BreakerConfig::new(1));
+        b.on_pair_failure("p1", "m1");
+        b.on_pair_failure("p1", "m2");
+        let live_providers = HashSet::from(["p1".to_string()]);
+        let live_pairs = HashSet::from([("p1".to_string(), "m2".to_string())]);
+        b.prune_to(&live_providers, Some(&live_pairs));
+        assert_eq!(b.dead_tier("p1", "m1"), None);
+        assert_eq!(b.dead_tier("p1", "m2"), Some(DeadTier::Pair));
+        let none = HashSet::new();
+        b.prune_to(&none, Some(&HashSet::new()));
+        assert!(!b.is_dead("p1"));
+    }
+
+    #[tokio::test]
+    async fn probe_timeout_does_not_revive_and_does_not_tcp_fallback() {
+        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let task = tokio::spawn(async move {
+            let Ok((_sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+        else {
+            return;
+        };
+        assert!(
+            !probe_one(&client, &format!("http://{addr}")).await,
+            "an HTTP timeout must not be turned into a TCP-connect revive"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_healthy_upstream_revives_but_5xx_does_not() {
+        for (status, expected) in [("200 OK", true), ("500 Internal Server Error", false)] {
+            let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+                return;
+            };
+            let Ok(addr) = listener.local_addr() else {
+                return;
+            };
+            let body = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            let task = tokio::spawn(async move {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                use tokio::io::AsyncWriteExt as _;
+                let _ = sock.write_all(body.as_bytes()).await;
+            });
+            let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(1))
+                .build()
+            else {
+                return;
+            };
+            assert_eq!(
+                probe_one(&client, &format!("http://{addr}")).await,
+                expected,
+                "status {status}"
+            );
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn force_revive_cluster_only_fires_the_vote_withdrawal_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut b = CircuitBreaker::new(BreakerConfig::new(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        b.set_cluster_hooks(
+            None,
+            Some(Arc::new(move |_: &str| {
+                c.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        let providers = std::collections::HashSet::from(["p_cluster_only".to_string()]);
+        b.apply_cluster_dead(&providers);
+        let out = b.force_revive("p_cluster_only");
+        assert!(out.was_cluster_dead);
+        assert!(!out.was_local_dead);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "vote withdrawal must fire");
+        assert!(!b.is_dead("p_cluster_only"));
+    }
+
+    #[test]
+    fn breaker_gauges_return_to_zero_on_every_removal_path() {
+        let _ = crate::admin::metrics::render();
+        let b = CircuitBreaker::new(BreakerConfig::new(1));
+
+        b.on_pair_failure("p_gauge_pair", "m1");
+        assert_eq!(
+            crate::admin::metrics::breaker_pair_dead_value("p_gauge_pair", "m1"),
+            1
+        );
+        assert_eq!(crate::admin::metrics::breaker_dead_value("p_gauge_pair"), 1);
+        b.on_success_for("p_gauge_pair", "m1");
+        assert_eq!(
+            crate::admin::metrics::breaker_pair_dead_value("p_gauge_pair", "m1"),
+            0
+        );
+        assert_eq!(crate::admin::metrics::breaker_dead_value("p_gauge_pair"), 0);
+
+        b.on_failure("p_gauge_host");
+        assert_eq!(crate::admin::metrics::breaker_dead_value("p_gauge_host"), 1);
+        b.on_success("p_gauge_host");
+        assert_eq!(crate::admin::metrics::breaker_dead_value("p_gauge_host"), 0);
+
+        b.apply_cluster_dead(&std::collections::HashSet::from([
+            "p_gauge_cluster".to_string()
+        ]));
+        assert_eq!(
+            crate::admin::metrics::breaker_dead_value("p_gauge_cluster"),
+            1
+        );
+        b.apply_cluster_dead(&std::collections::HashSet::new());
+        assert_eq!(
+            crate::admin::metrics::breaker_dead_value("p_gauge_cluster"),
+            0
+        );
     }
 }

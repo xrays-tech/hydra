@@ -801,7 +801,7 @@ impl ServeHttp for AdminService {
         // reaching this port could otherwise push a newline- or ANSI-bearing
         // novel, or an unbounded string, into operator-visible logs and response
         // bodies.
-        let trace_id = relayed_trace_id(session).unwrap_or_else(crate::proxy::new_trace_id);
+        let trace_id = relayed_trace_id(session).unwrap_or_else(crate::trace_id::new_trace_id);
         let method = session.req_header().method.as_str().to_string();
         let path = session.req_header().uri.path().to_string();
         let query = session.req_header().uri.query().map(str::to_string);

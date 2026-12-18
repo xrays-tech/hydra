@@ -8,10 +8,8 @@
   > client still uploading a large body may observe a connection reset before it reads the `413`
   > body.
 
-and the code agrees (`tenant_api/mod.rs::read_body` returns the 413 tuple straight away), while the
-DATA plane's hard-cap path *does* call `session.as_downstream_mut().drain_request_body()` before
-answering `413` (`proxy.rs`). So one plane is polite to a client that is still uploading and the
-other is documented not to be. Nothing had measured either, and "may observe a connection reset"
+and the code agrees (`tenant_api/mod.rs::read_body` returns the 413 tuple straight away); the DATA
+plane's hard-cap path also closes without draining (`proxy.rs`) so both planes behave the same way. Nothing had measured either, and "may observe a connection reset"
 is exactly the kind of claim that is either true on the wire or not:
 
   T1  the tenant API with a body that FITS in the socket buffers: the `413 payload_too_large` is
@@ -19,8 +17,8 @@ is exactly the kind of claim that is either true on the wire or not:
   T2  the tenant API with a body that is DRIBBLED in: what the client actually observes — a
       readable `413`, or a broken write before it can read one — AND how much of the upload the node
       consumed before it answered (at the 1 MiB cap, or only after draining all 2 MiB)
-  T3  the CONTRAST: the data plane with an oversized drippled body drains, so the client can always
-      read its `413 request_body_too_large`
+  T3  the data plane also closes WITHOUT draining: an oversized drippled body gets a prompt
+      `413 request_body_too_large` and the connection closes (the read budget is already spent)
   T4  after either outcome a FRESH connection is served normally (no lingering damage)
 
 Run: python3 integration/test_body_cap_drain.py    # needs target/debug/hydra
@@ -304,19 +302,18 @@ def main():
               readable2 and seen2["write_error"] is None,
               f"{seen2['status_line']!r} write_error={seen2['write_error']!r}")
 
-        # ---- T3: the data plane's contrast (it DRAINS before answering) -------------
+        # ---- T3: the data plane also closes WITHOUT draining -----------------------
         body3 = b'{"model":"echo","messages":[{"role":"user","content":"' + b"y" * (DATA_CAP * 2) + b'"}]}'
         seen3 = dribble(DATA, "/v1/chat/completions", DOMAIN, TENANT_TOKEN, len(body3),
                         chunk=8 * 1024, pause=0.02)
         announce("T3 the DATA plane with a drippled oversized body",
                  f"wrote {seen3['written']}/{seen3['total']} bytes, write_error="
                  f"{seen3['write_error']!r}, response={seen3['status_line']!r}")
-        check("T3: the data plane DRAINS the rest of the upload first (it consumed ALL "
-              "131125 bytes before answering), so the client can always read its "
-              "`413 request_body_too_large`",
+        check("T3: the data plane closes without draining: it answers `413 "
+              "request_body_too_large` before consuming the whole upload",
               seen3["status_line"].startswith("HTTP/1.1 413")
               and "request_body_too_large" in seen3["body"]
-              and seen3["written"] == seen3["total"],
+              and seen3["written"] < seen3["total"],
               f"{seen3['status_line']!r} wrote {seen3['written']}/{seen3['total']}")
 
         # ---- T4: a fresh connection works on both planes ---------------------------
@@ -336,8 +333,8 @@ def main():
     if failures:
         print(f"BODY CAP DRAIN: FAILED ({len(failures)}): " + "; ".join(failures))
         return 1
-    print("BODY CAP DRAIN: PASSED (the tenant API's non-draining 413 is real on the wire, the data "
-          "plane drains and lets the client read its 413, and neither leaves damage behind)")
+    print("BODY CAP DRAIN: PASSED (both tenant API and data plane close without draining, "
+          "answer 413 promptly, and leave no damage behind)")
     return 0
 
 

@@ -238,6 +238,20 @@ impl RecordingSink {
     fn records(&self) -> Vec<UsageRecord> {
         self.inner.lock().unwrap().clone()
     }
+
+    /// Wait briefly for the logging phase to deliver its record; the HTTP
+    /// response can reach the client a few scheduler ticks before the sink
+    /// future runs under a parallel test load.
+    async fn wait_records(&self) -> Vec<UsageRecord> {
+        for _ in 0..100 {
+            let records = self.records();
+            if !records.is_empty() {
+                return records;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.records()
+    }
 }
 
 // ===========================================================================
@@ -310,12 +324,16 @@ async fn v1_messages_selects_anthropic_usage_scanner() {
     assert_eq!(resp.status(), 200);
     let _ = resp.text().await;
 
-    let records = recording.records();
+    let records = recording.wait_records().await;
     assert_eq!(records.len(), 1, "exactly one usage record expected");
     let r = &records[0];
     // Anthropic scanner: input_tokens → tokens_in, output_tokens → tokens_out,
     // cache_read_input_tokens → cache_hit_tokens. No derived total is stored.
-    assert_eq!(r.tokens_in, Some(42), "input_tokens → tokens_in");
+    assert_eq!(
+        r.tokens_in,
+        Some(49),
+        "Anthropic total input = input_tokens 42 + cache_read 7"
+    );
     assert_eq!(r.tokens_out, Some(13), "output_tokens → tokens_out");
     assert_eq!(
         r.cache_hit_tokens,
@@ -386,7 +404,7 @@ async fn v1_chat_completions_regression_generic_scanner() {
     assert_eq!(resp.status(), 200);
     let _ = resp.text().await;
 
-    let records = recording.records();
+    let records = recording.wait_records().await;
     assert_eq!(records.len(), 1, "exactly one usage record expected");
     let r = &records[0];
     // Generic scanner: OpenAI-style fields parsed into neutral names.

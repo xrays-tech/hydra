@@ -226,6 +226,28 @@ async fn bootstrap() -> Result<BootstrapComponents, Box<dyn std::error::Error>> 
     let limiter = state::build_limiter();
     let admission = hydra_server::proxy::admission::AdmissionControl::new();
 
+    // Prune breaker and admission state whenever a config snapshot is swapped in
+    // (local write or peer change), so a deleted provider/model cannot leave a
+    // stale dead entry or a stale gate behind.
+    {
+        let breaker = breaker.clone();
+        let admission = admission.clone();
+        store.on_snapshot_change(Arc::new(move |cfg: &hydra_core::config::ConfigData| {
+            let live_providers: std::collections::HashSet<String> =
+                cfg.providers.keys().cloned().collect();
+            let live_pairs: std::collections::HashSet<(String, String)> = cfg
+                .models_by_key
+                .iter()
+                .flat_map(|(model, rows)| {
+                    rows.iter()
+                        .map(move |row| (row.provider_id.clone(), model.clone()))
+                })
+                .collect();
+            breaker.prune_to(&live_providers, Some(&live_pairs));
+            admission.prune_to(&live_providers);
+        }));
+    }
+
     // The sink is moved into `AppState` further down, once the invalidation
     // stream exists (see the note there), so keep a handle for the flush hook.
     let sink_for_flush = sink.clone();

@@ -129,6 +129,9 @@ pub mod proxy;
 /// under a real backend (plain `proxy` links the `noop_tls` stub instead).
 #[cfg(any(feature = "tls-boringssl", feature = "tls-openssl"))]
 pub mod tls;
+/// Process-unique request trace ids (pid + boot nanos + monotonic sequence).
+#[cfg(feature = "proxy")]
+pub mod trace_id;
 
 // --- W5: admin service & observability ------------------------------------
 /// `ServeHttp` admin REST API + self-hosted metrics. Depends on the proxy shell

@@ -74,7 +74,7 @@ use tracing::{debug, info, warn};
 
 use crate::proxy::admission::{AdmissionControl, AdmissionError};
 use crate::proxy::breaker_wrap::CircuitBreaker;
-use crate::proxy::config::ProxyConfig;
+use crate::proxy::config::{BreakerScope, ProxyConfig};
 use crate::proxy::ctx::RequestContext;
 use crate::proxy::limiter::CountVerdict;
 use crate::proxy::peer::parse_endpoint;
@@ -456,20 +456,6 @@ impl HydraProxy {
     }
 }
 
-/// Generate a per-request trace id (dependency-free, monotonic-ish). Echoed
-/// back as `X-Hydra-Trace-Id` and threaded into the usage record.
-pub fn new_trace_id() -> String {
-    use std::time::SystemTime;
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // Mix in the thread id so concurrent requests don't collide on the same
-    // nanosecond; std thread id is opaque but hashable via Debug.
-    let tid = format!("{:?}", std::thread::current().id());
-    format!("hydra-{:x}-{}", nanos, tid.len())
-}
-
 #[async_trait::async_trait]
 impl ProxyHttp for HydraProxy {
     type CTX = RequestContext;
@@ -692,6 +678,19 @@ impl ProxyHttp for HydraProxy {
         //     an O(1) refcount clone per attempt.
         let req_header = session.req_header();
         let req_path = req_header.uri.path().to_string();
+        // Reject paths that would escape the provider base path once the HTTP
+        // client normalizes the URL — before body reads, limits, admission or
+        // any breaker/usage side effect.
+        if let Err(reject) = hydra_core::rewrite::validate_path(&req_path) {
+            debug!(
+                tenant = %tenant_id,
+                path = %req_path,
+                reason = reject.as_reason(),
+                "rejecting an unsafe request path"
+            );
+            session.set_keepalive(None);
+            return short_circuit(session, 400, reject.as_reason()).await;
+        }
         let method = req_header.method.as_str();
         let is_v1_route = req_path.starts_with("/v1/");
         let has_body = method == "POST" || method == "PUT" || method == "PATCH";
@@ -765,8 +764,10 @@ impl ProxyHttp for HydraProxy {
                 }
                 Ok(BodyOutcome::Done) => Bytes::from(buf),
                 Ok(BodyOutcome::TooLarge) => {
+                    // Close without draining: the read budget is already spent
+                    // on an oversized/slow client, so draining here would pin
+                    // the worker beyond the deadline.
                     session.set_keepalive(None);
-                    let _ = session.as_downstream_mut().drain_request_body().await;
                     return short_circuit(session, 413, "request_body_too_large").await;
                 }
                 Ok(BodyOutcome::ReadError) => {
@@ -1168,13 +1169,25 @@ impl ProxyHttp for HydraProxy {
             last_failure_was_admission = false;
 
             // Build + send (Oracle correction #10: start the TTFT timer before send).
-            let req = self.provider_client.build_request(
+            let req = match self.provider_client.build_request(
                 &original_header,
                 provider,
                 upstream_key,
                 &body_bytes,
                 &ctx.trace_id,
-            );
+            ) {
+                Ok(req) => req,
+                Err(reject) => {
+                    warn!(
+                        trace_id = %ctx.trace_id,
+                        path = %original_header.uri.path(),
+                        reason = reject.as_reason(),
+                        "rejecting a request path that would escape the provider base path"
+                    );
+                    session.set_keepalive(None);
+                    return short_circuit(session, 400, reject.as_reason()).await;
+                }
+            };
             // forward_latency_ms: Hydra's own overhead (auth + routing + body
             // read) = request start → just before the upstream send. Captured
             // once (first attempt): on failover the additional elapsed time is
@@ -1249,8 +1262,10 @@ impl ProxyHttp for HydraProxy {
                             return Ok(true);
                         }
                         // The body was delivered to the client in full: this is the
-                        // provider-side health evidence the breaker wants.
-                        self.state.breaker.on_success(&cand.provider_id);
+                        // provider-side health evidence the breaker wants. A
+                        // model-less passthrough deliberately does not touch the
+                        // breaker.
+                        self.record_upstream_success(&cand.provider_id, model_for_route.as_deref());
                         return Ok(true);
                     } else {
                         // Non-2xx from the provider. Failover to the next
@@ -1268,7 +1283,11 @@ impl ProxyHttp for HydraProxy {
                         // no_available_provider for that provider and
                         // re-tripping it on demand.
                         if (500..600).contains(&status_code) {
-                            self.state.breaker.on_failure(&cand.provider_id);
+                            self.record_upstream_failure(
+                                &cand.provider_id,
+                                model_for_route.as_deref(),
+                                false,
+                            );
                         }
                         last_error = Some(format!(
                             "provider {} returned {}",
@@ -1282,7 +1301,15 @@ impl ProxyHttp for HydraProxy {
                     }
                 }
                 Err(e) => {
-                    self.state.breaker.on_failure(&cand.provider_id);
+                    let connect_failure = match &e {
+                        crate::proxy::provider_client::SendError::Transport(re) => re.is_connect(),
+                        crate::proxy::provider_client::SendError::FirstByteTimeout { .. } => false,
+                    };
+                    self.record_upstream_failure(
+                        &cand.provider_id,
+                        model_for_route.as_deref(),
+                        connect_failure,
+                    );
                     last_error = Some(format!("provider {}: {e}", cand.provider_id));
 
                     // A transport error is NOT automatically safe to retry.
@@ -1662,6 +1689,28 @@ impl ProxyHttp for HydraProxy {
 // ---------------------------------------------------------------------------
 
 impl HydraProxy {
+    /// Attribute a provider-side failure to the host or pair scope. Model-less
+    /// passthrough requests never touch the breaker.
+    fn record_upstream_failure(&self, provider_id: &str, model_key: Option<&str>, host: bool) {
+        let Some(model) = model_key.filter(|m| !m.is_empty()) else {
+            return;
+        };
+        let use_host = host || self.state.proxy.breaker.scope == BreakerScope::Provider;
+        if use_host {
+            self.state.breaker.on_failure(provider_id);
+        } else {
+            self.state.breaker.on_pair_failure(provider_id, model);
+        }
+    }
+
+    /// Record a completed real response for the attempted `(provider, model)`
+    /// pair (and reset the host streak). Model-less passthrough is skipped.
+    fn record_upstream_success(&self, provider_id: &str, model_key: Option<&str>) {
+        if let Some(model) = model_key.filter(|m| !m.is_empty()) {
+            self.state.breaker.on_success_for(provider_id, model);
+        }
+    }
+
     /// Stream a successful provider response back to the downstream `Session`
     /// chunk-by-chunk, scanning each chunk for SSE usage with `ctx.scanner`
     /// (terminate-mode §4.1 ⑧). Keeps the connection from being reused for
@@ -1721,9 +1770,7 @@ impl HydraProxy {
         // (Pingora also strips the header on h2), and an HTTP/1.0 client must
         // stay close-delimited. 204/304 have no body (RFC 9112 §6.1 forbids TE
         // on 204); Pingora forces length-0 framing for them anyway.
-        if session.req_header().version == http::Version::HTTP_11
-            && !matches!(status, 204 | 304)
-        {
+        if session.req_header().version == http::Version::HTTP_11 && !matches!(status, 204 | 304) {
             let _ = resp_header.insert_header("Transfer-Encoding", "chunked");
         }
 
@@ -1765,7 +1812,7 @@ impl HydraProxy {
                     // NOT feed the breaker — a downstream write failure usually
                     // means the CLIENT went away, which must not mark a provider
                     // unhealthy. Silence from the upstream has no such ambiguity.)
-                    self.state.breaker.on_failure(provider_id);
+                    self.record_upstream_failure(provider_id, ctx.model_key.as_deref(), false);
                     return Err(pingora_err(format!(
                         "upstream sent no body byte for {}s mid-stream; closing",
                         self.state.proxy.upstream_stream_idle_timeout_secs

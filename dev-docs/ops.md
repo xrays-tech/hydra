@@ -911,24 +911,38 @@ ordinary 404s; per-(tenant, user, model, key, session) pinning is **Global Role*
 
 ## 6. Circuit-breaker operations (design §8.4)
 
-A provider enters the **dead-set** after `threshold` (default 5) **consecutive**
-failures. Dead providers are excluded from candidate selection (router §7.1
-step 4). A background probe task pings `GET {endpoint}/v1/models` every
-`probe_interval` (default 10 s) with a 1.5 s timeout; on success it revives the
-provider (clears the streak + dead-set). A bare TCP connect is the fallback when
-HTTP probing itself errors.
+A **host** scope enters the dead-set after `threshold` (default 5)
+**consecutive** connect-class failures (DNS/TCP/TLS/refused); this excludes every
+model on that provider. A model **pair** `(provider, model)` enters its own
+dead-set after the same threshold of 5xx / first-byte-timeout / stream-idle
+failures; sibling models on the same provider stay routable. 4xx (including
+408/429) and admission-capacity errors never trip either tier. The default is
+pair scope; `HYDRA_BREAKER_SCOPE=provider` collapses all failures to the host
+tier as a no-redeploy rollback.
+
+A background probe task pings `GET {endpoint}/v1/models` every
+`probe_interval` (default 10 s) with a 1.5 s timeout; on success it clears the
+host dead-set and **all pairs** of that provider (an interim rule: the probe is
+provider-level, not model-level). A bare TCP connect is a bounded fallback only
+for connect-class errors; an HTTP timeout does **not** revive a provider.
 
 ### 6.1 Inspect / force reset
 
 ```bash
-# List dead providers:
+# List dead providers / host-dead providers / dead pairs:
 curl http://127.0.0.1:8081/api/v1/breaker -H "Authorization: Bearer $T"
-# → { "dead": ["p-openai-failover"] }
+# → { "dead": ["p-openai-failover"], "host_dead": [],
+#     "dead_pairs": [{"provider_id":"p-openai-failover","model_key":"gpt-4o"}] }
 
-# Force-reset a provider (e.g. after a known fix, before the probe catches up):
+# Force-reset a provider (host + all pairs; e.g. after a known fix):
 curl -X DELETE http://127.0.0.1:8081/api/v1/breaker/p-openai-failover \
   -H "Authorization: Bearer $T"
-# → { "reset": "p-openai-failover", "was_dead": true, "dead": [] }
+# → { "reset": "...", "was_dead": true, "was_local_dead": false,
+#     "was_cluster_dead": false, "was_pair_dead": true,
+#     "dead": [], "dead_pairs": [] }
+
+The reset is **node-local**. It withdraws this node's Redis vote; other nodes
+converge through the existing vote TTL/sync (or their own reset).
 ```
 
 ### 6.2 `status = -1` semantics (design §8.4)
@@ -955,13 +969,11 @@ promise in the paragraph above is real, and so are its two sharp edges:
   answered (unauthenticated, throttled, or without that route), while a 5xx means it is still
   failing. A bare TCP connect is the fallback when the HTTP probe itself errors (DNS, TLS,
   timeout).
-- **There are no breaker knobs to tune.** `threshold` (**5**) and `probe_interval` (**10 s**)
-  are compiled-in defaults (`hydra-server/src/proxy/config.rs::BreakerPolicy::default()`): no
-  environment variable reads them and this project ships **no config file at all** (there is no
-  loader), even though `design.md`'s `[breaker]` sketch and earlier revisions of this section
-  read as if there were. An operator who wants a provider back sooner than the probe does has
-  exactly one lever: `DELETE /api/v1/breaker/{id}` (§6.1). In cluster mode `HYDRA_BREAKER_QUORUM`
-  is the one breaker setting that IS read (see §13).
+- `threshold` (**5**) and `probe_interval` (**10 s**) remain compiled-in defaults
+  (`hydra-server/src/proxy/config.rs::BreakerPolicy::default()`). The scope is read from
+  `HYDRA_BREAKER_SCOPE` (`pair` default / `provider` rollback). An operator who wants a
+  provider back sooner than the probe does has `DELETE /api/v1/breaker/{id}` (§6.1). In
+  cluster mode `HYDRA_BREAKER_QUORUM` is also read (see §13).
 
 ---
 
@@ -1030,7 +1042,7 @@ Two body caps ~~interact with failover~~ （terminate-mode 下只剩硬上限）
 | Cap | Default | Effect when exceeded |
 |-----|---------|----------------------|
 | ~~`max_request_body` (soft)~~ | ~~8 MiB~~ | **已删除（terminate-mode 不使用）**：terminate-mode 读全 body，故障转移用 `Bytes::clone` O(1) 重放，无"软上限禁用重放"机制。 |
-| `HYDRA_MAX_REQUEST_BODY_HARD` | 32 MiB (= 33554432 **bytes**) | **413 Payload Too Large**（体为 `{"error":{"message":"request_body_too_large","type":"proxy_error"}}`）立即返回并关闭连接（`set_keepalive(None)`，§6.7）。在 `request_filter` 的全 body 读取循环中检测。**值按字节给**（例：`4194304` = 4 MiB）；`0`/非法值被拒绝并回落默认。2026-09-29 起可配置 —— 此前该值只来自 `ProxyConfig::default()`，本表下面那句"调低它降内存"的建议**根本无法执行**（实测：`HYDRA_MAX_REQUEST_BODY_HARD=1048576` 时 2 MiB 的体被 413，未设置时同一请求正常通过）。 |
+| `HYDRA_MAX_REQUEST_BODY_HARD` | 32 MiB (= 33554432 **bytes**) | **413 Payload Too Large**（体为 `{"error":{"message":"request_body_too_large","type":"proxy_error"}}`）立即返回并关闭连接（`set_keepalive(None)`），**不再排空剩余 body**（读取预算已花在超限客户端上，排空会额外占住 worker）。在 `request_filter` 的全 body 读取循环中检测。**值按字节给**（例：`4194304` = 4 MiB）；`0`/非法值被拒绝并回落默认。2026-09-29 起可配置 —— 此前该值只来自 `ProxyConfig::default()`，本表下面那句"调低它降内存"的建议**根本无法执行**（实测：`HYDRA_MAX_REQUEST_BODY_HARD=1048576` 时 2 MiB 的体被 413，未设置时同一请求正常通过）。 |
 | `HYDRA_REQUEST_BODY_TIMEOUT_SECS` | 60 s | **408 Request Timeout** + 关闭连接（不排空——这个客户端本来就不在发送）。这是**整个 body** 的总期限，不是空闲期限：pingora 对 HTTP/1 的 body 读取只有 per-read 期限（每个字节都会重置它），HTTP/2 则完全没有读超时，所以只有总期限挡得住"发一半就不发了"的客户端。**可达性（2026-09-29 实测，T10 更新）**：body 读取发生在**租户解析与认证之后**（`proxy.rs`：`resolve_tenant` → 认证 → 读全 body），so this hole is NOT triggerable by arbitrary anonymous clients — an authentication-rejected request gets answered before large-body upload (measured then: auth upstream unreachable ⇒ 33 MiB client got `503 auth_upstream_unavailable` with `size_upload=0`; since T10 the same shape is `401 invalid_api_key`). But ANY caller holding a valid api-key for the tenant reaches this step (there is no external auth service left whose laxity or absence gates it), so it remains a **cross-tenant availability** risk; the premise is simply "this request authenticates"。默认值按 `max_request_body_hard`（32 MiB）标定：60 s ≈ 0.5 MB/s 传满上限，慢链路请显式调大。`0` 被拒绝（那会 408 掉所有带 body 的请求）。 |
 | body 读取出错 | — | **400 `request_body_read_error`** + 关闭。读取错误曾被当作"body 正常结束"，把**截断的** body 当完整请求转发给上游（静默损坏路径）；现在 fail-closed。 |
 
@@ -1057,7 +1069,7 @@ Two body caps ~~interact with failover~~ （terminate-mode 下只剩硬上限）
   Key series: `hydra_requests_total`, `hydra_request_duration_seconds`,
   `hydra_upstream_duration_seconds`, `hydra_retries_total`,
   `hydra_tokens_total`, `hydra_auth_decisions_total`,
-  `hydra_breaker_dead`, `hydra_breaker_state_transitions_total`,
+  `hydra_breaker_dead`, `hydra_breaker_pair_dead`, `hydra_breaker_state_transitions_total`,
   `hydra_limit_rejected_total`, `hydra_sni_host_mismatch_total`,
   `hydra_route_errors_total`, `hydra_mid_stream_errors_total`,
   **`hydra_usage_records_dropped_total{reason}`** — the one series that says you are
@@ -1492,6 +1504,7 @@ Other runtime knobs (unchanged by the cluster rewrite):
 |---|---|
 | `HYDRA_UPSTREAM_CONNECT_TIMEOUT_SECS` | TCP/TLS connect bound (default **10**); must be strictly below the first-byte bound. `0`/garbage falls back. |
 | `HYDRA_UPSTREAM_FIRST_BYTE_TIMEOUT_SECS` | Response-header bound (default 30); `0` falls back. |
+| `HYDRA_BREAKER_SCOPE` | `pair` (default) isolates a `(provider, model)` failure; `provider` restores the legacy provider-wide attribution. Invalid values keep `pair`. |
 | `HYDRA_UPSTREAM_STREAM_IDLE_TIMEOUT_SECS` | Max gap between streamed body chunks (default 120); `0` rejected. |
 | `HYDRA_MAX_REQUEST_BODY_HARD` | Request-body hard cap in bytes (default 33554432 = 32 MiB); exceed ⇒ 413. |
 | `HYDRA_REQUEST_BODY_TIMEOUT_SECS` | Total request-body read deadline (default 60); exceed ⇒ 408. |
@@ -1649,8 +1662,9 @@ commit.
   failure is not a node-down signal.
 - **MySQL portability subset**: booleans are `SMALLINT` 0/1 and `expires_at` stays RFC3339
   text (lexicographic compare); see `migrations/mysql/0001_init.sql`.
-- Breaker `threshold` (5) and `probe_interval` (10s) remain compiled-in; the lever is
-  `DELETE /api/v1/breaker/{id}`.
+- Breaker `threshold` (5) and `probe_interval` (10s) remain compiled-in; the scope
+  rollback is `HYDRA_BREAKER_SCOPE=provider`, and the reset lever is
+  `DELETE /api/v1/breaker/{id}` (node-local).
 - `HYDRA_FAILOVER_GRACE_MS` was never wired and is retired (§13.3b). `HYDRA_BREAKER_QUORUM`
   uses an in-code default (`1`) **and is read**. `HYDRA_RATE_LIMIT_FAIL_MODE` **does not
   exist at all**: the Redis rate-limit path is hard-coded fail-open.

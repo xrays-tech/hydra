@@ -4,7 +4,8 @@
 -- Provider-NEUTRAL token columns (design §9.5): the metering table records
 -- tokens sent / cache hits / tokens returned regardless of upstream schema.
 --   tokens_in        — tokens SENT in the request (all input, cache included;
---                       OpenAI prompt_tokens / Anthropic input_tokens)
+--                       OpenAI prompt_tokens / Anthropic input_tokens +
+--                       cache_read + cache_creation)
 --   cache_hit_tokens — tokens that hit the prompt cache (subset of tokens_in;
 --                       OpenAI prompt_tokens_details.cached_tokens / Anthropic
 --                       cache_read_input_tokens)

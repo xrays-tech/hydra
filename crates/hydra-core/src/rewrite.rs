@@ -164,6 +164,63 @@ fn default_port(scheme: &str) -> u16 {
         _ => 80,
     }
 }
+/// Why a downstream request path cannot be forwarded to an upstream provider.
+///
+/// The gateway interpolates the client path into the upstream URL, and the HTTP
+/// client then normalizes that URL — so a `.` / `..` segment (or a
+/// percent-encoded one the client decodes into one) escapes the provider's
+/// configured base path while carrying the provider credential. Such paths are
+/// rejected instead of forwarded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathReject {
+    /// A `.` / `..` segment, or a percent-encoded `.` / `/` / `\\`
+    /// (`%2e` / `%2f` / `%5c`, any case) that the URL parser decodes into one.
+    Traversal,
+    /// A control character, space or backslash: none can appear in a URL path,
+    /// and any of them would corrupt the request line.
+    Malformed,
+}
+
+impl PathReject {
+    /// Stable, value-free reason label for logs and error bodies.
+    #[must_use]
+    pub fn as_reason(self) -> &'static str {
+        match self {
+            Self::Traversal => "path_traversal",
+            Self::Malformed => "malformed_path",
+        }
+    }
+}
+
+/// Validate a downstream request path before it is interpolated into an
+/// upstream URL.
+///
+/// Rejects dot segments and their percent-encoded spellings, plus control
+/// characters, spaces and backslashes. Everything else — including non-ASCII
+/// UTF-8 and ordinary percent-escapes such as `%20` — is forwarded untouched.
+pub fn validate_path(req_path: &str) -> Result<(), PathReject> {
+    for segment in req_path.split('/') {
+        if segment == "." || segment == ".." {
+            return Err(PathReject::Traversal);
+        }
+    }
+    let bytes = req_path.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\\' || b == b' ' || b.is_ascii_control() {
+            return Err(PathReject::Malformed);
+        }
+        if b == b'%' {
+            if let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                let escape = [h.to_ascii_lowercase(), l.to_ascii_lowercase()];
+                if matches!(&escape, b"2e" | b"2f" | b"5c") {
+                    return Err(PathReject::Traversal);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rewrite a downstream request path onto an upstream endpoint (design §6.5).
 ///
 /// Rules:
@@ -175,9 +232,12 @@ fn default_port(scheme: &str) -> u16 {
 /// - The `:port` is omitted when it equals the scheme default (`443` for
 ///   `https`, `80` for `http`) and shown otherwise — matching how the W2 loader
 ///   fills `EndpointUrl` from a URL that carries no explicit port.
+/// - Rejects ([PathReject]) any path that could escape `path_prefix` once the
+///   HTTP client normalizes the URL.
 ///
 /// Allocation is limited to building the returned `String`.
-pub fn rewrite_path(req_path: &str, endpoint: &EndpointUrl) -> String {
+pub fn rewrite_path(req_path: &str, endpoint: &EndpointUrl) -> Result<String, PathReject> {
+    validate_path(req_path)?;
     let tail = match memchr::memmem::find(req_path.as_bytes(), b"/v1") {
         Some(idx) => &req_path[idx..],
         None => req_path,
@@ -206,7 +266,7 @@ pub fn rewrite_path(req_path: &str, endpoint: &EndpointUrl) -> String {
     }
     out.push_str(&endpoint.path_prefix);
     out.push_str(tail);
-    out
+    Ok(out)
 }
 
 /// Mask an api-key so it is identifiable but never plaintext (design §9.5 /

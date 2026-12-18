@@ -304,7 +304,7 @@ async fn insert_batch_clickhouse_http(
 ///
 /// **Derivation — anchored on `trace_id`.** `trace_id` is the right anchor because:
 ///  * it is per-request: every proxied request is handed a fresh id at context
-///    init (`proxy::new_trace_id`, `proxy/ctx.rs` — `hydra-<nanos>-<…>`), so two
+///    init (`trace_id::new_trace_id`, `proxy/ctx.rs` — process prefix + sequence), so two
 ///    different events get two different trace ids (a nanosecond clock mixed with
 ///    the thread id);
 ///  * it is never empty on the production path (always `hydra-…`), and there is

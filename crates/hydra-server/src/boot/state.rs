@@ -161,6 +161,12 @@ pub(crate) fn proxy_config_from_env() -> Result<ProxyConfig, Box<dyn std::error:
         session_affinity: hydra_server::proxy::config::parse_session_affinity(
             std::env::var("HYDRA_SESSION_AFFINITY").ok().as_deref(),
         ),
+        breaker: hydra_server::proxy::config::BreakerPolicy {
+            scope: hydra_server::proxy::config::parse_breaker_scope(
+                std::env::var("HYDRA_BREAKER_SCOPE").ok().as_deref(),
+            ),
+            ..Default::default()
+        },
         ..ProxyConfig::default()
     })
 }

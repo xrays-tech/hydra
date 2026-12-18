@@ -452,14 +452,17 @@ mod tests {
 /// the metering table has one stable schema regardless of upstream:
 ///
 /// - `tokens_in` — tokens SENT in the request (all input, cache hits
-///   included). Maps from OpenAI `prompt_tokens` / Anthropic `input_tokens`.
+///   included). Maps from OpenAI `prompt_tokens`; for Anthropic it is the
+///   official total `input_tokens + cache_read_input_tokens +
+///   cache_creation_input_tokens` (the raw `input_tokens` alone excludes both
+///   cache buckets).
 /// - `tokens_out` — tokens RETURNED by the model. Maps from OpenAI
 ///   `completion_tokens` / Anthropic `output_tokens`.
 /// - `cache_hit_tokens` — tokens in the request that hit the prompt cache; a
 ///   SUBSET of `tokens_in`. Maps from OpenAI
 ///   `prompt_tokens_details.cached_tokens` / Anthropic
-///   `cache_read_input_tokens`. `None` when the provider does not report it
-///   (the dimension is simply absent, not zero).
+///   `cache_read_input_tokens` (cache creation is not a hit). `None` when the
+///   provider does not report it (the dimension is simply absent, not zero).
 ///
 /// There is deliberately NO `total_tokens` field: it is derivable
 /// (`tokens_in + tokens_out`) and carries no billing meaning.

@@ -589,11 +589,16 @@ async fn failover_advances_on_provider_error_then_breaker_records() {
     let body = resp.text().await.expect("body");
     assert!(body.contains("chat.completion"), "body: {body}");
 
-    // The dead provider recorded a breaker failure; the live one a success.
+    // The dead provider recorded a pair failure for gpt-4; host scope stays clean.
+    assert_eq!(
+        breaker.pair_fail_count("p_dead", "gpt-4"),
+        1,
+        "dead provider should have 1 pair failure for gpt-4"
+    );
     assert_eq!(
         breaker.fail_count("p_dead"),
-        1,
-        "dead provider should have 1 failure"
+        0,
+        "an HTTP 500 is pair-scoped, not a host connect failure"
     );
     assert_eq!(
         breaker.fail_count("p_live"),
@@ -703,7 +708,7 @@ async fn usage_tokens_extracted_from_response() {
     let _ = resp.text().await;
 
     // The recording sink should have captured one record with the usage tokens.
-    let records = recording.records();
+    let records = recording.wait_records().await;
     assert_eq!(records.len(), 1, "exactly one usage record expected");
     let r = &records[0];
     assert_eq!(r.tokens_in, Some(13));
@@ -1602,7 +1607,7 @@ async fn usage_record_never_invents_attribution_without_a_principal() {
     );
     let _ = resp.text().await;
 
-    let records = recording.records();
+    let records = recording.wait_records().await;
     assert_eq!(
         records.len(),
         1,
@@ -1679,6 +1684,17 @@ impl hydra_server::usage::UsageSink for RecordingSink {
 impl RecordingSink {
     fn records(&self) -> Vec<UsageRecord> {
         self.inner.lock().unwrap().clone()
+    }
+
+    async fn wait_records(&self) -> Vec<UsageRecord> {
+        for _ in 0..100 {
+            let records = self.records();
+            if !records.is_empty() {
+                return records;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.records()
     }
 }
 
@@ -3256,9 +3272,13 @@ async fn a_provider_that_stalls_after_its_headers_trips_the_breaker() {
         }
     }
     assert_eq!(
-        breaker.fail_count("p1"),
+        breaker.pair_fail_count("p1", "gpt-4"),
         5,
-        "each stalled stream must be exactly one provider failure"
+        "each stalled stream must be exactly one pair failure for gpt-4"
+    );
+    assert_eq!(
+        breaker.dead_tier("p1", "gpt-4"),
+        Some(hydra_core::breaker::DeadTier::Pair)
     );
     assert!(
         breaker.is_dead("p1"),
@@ -3309,6 +3329,169 @@ async fn state_for_body_read(
     )
     .await;
     (auth_server, state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_body_gets_a_prompt_413_without_draining_the_rest() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("unexpected"))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let pool = common::setup_pool().await;
+    seed_one(&pool, &upstream.uri()).await;
+    let state = build_state_with_proxy_config(
+        &pool,
+        ProxyConfig {
+            max_request_body_hard: 64 * 1024,
+            ..ProxyConfig::default()
+        },
+    )
+    .await;
+    let root = start_proxy(state);
+    let port: u16 = root
+        .rsplit(':')
+        .next()
+        .expect("port in root")
+        .parse()
+        .expect("port parses");
+
+    let (status_line, elapsed) = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut stream = None;
+        for _ in 0..60 {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        let mut s = stream.expect("proxy never accepted a connection");
+        s.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        s.write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\n\
+              Host: localhost\r\n\
+              Authorization: Bearer test-client-key\r\n\
+              content-type: application/json\r\n\
+              content-length: 131072\r\n\r\n",
+        )
+        .expect("write head");
+        // More than the 64 KiB cap; the node should answer before this loop
+        // finishes draining a slow upload.
+        let chunk = vec![b'a'; 8 * 1024];
+        for _ in 0..12 {
+            if let Err(_e) = s.write_all(&chunk) {
+                break;
+            }
+        }
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).expect("read 413");
+        (
+            String::from_utf8_lossy(&buf[..n]).to_string(),
+            started.elapsed(),
+        )
+    })
+    .await
+    .expect("blocking task");
+
+    assert!(
+        status_line.starts_with("HTTP/1.1 413"),
+        "expected 413, got {status_line}"
+    );
+    assert!(
+        status_line.contains("request_body_too_large"),
+        "reason must be request_body_too_large"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "413 must be prompt, not after draining the whole upload ({elapsed:?})"
+    );
+    assert_eq!(
+        upstream.received_requests().await.unwrap_or_default().len(),
+        0,
+        "oversized body must not be forwarded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_traversal_is_rejected_before_the_upstream() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("should not be reached"))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let pool = common::setup_pool().await;
+    seed_one(&pool, &upstream.uri()).await;
+    let state = build_state(&pool).await;
+    let root = start_proxy(state);
+    let port: u16 = root
+        .rsplit(':')
+        .next()
+        .expect("port in root")
+        .parse()
+        .expect("port parses");
+
+    let head = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut stream = None;
+        for _ in 0..60 {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        let mut s = stream.expect("proxy never accepted a connection");
+        s.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        s.write_all(
+            b"POST /v1/%2e%2e/admin HTTP/1.1\r\n\
+              Host: localhost\r\n\
+              Authorization: Bearer test-client-key\r\n\
+              content-type: application/json\r\n\
+              content-length: 2\r\n\r\n{}",
+        )
+        .expect("write request");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() > 16 {
+                        break;
+                    }
+                }
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    })
+    .await
+    .expect("blocking task");
+
+    assert!(
+        head.starts_with("HTTP/1.1 400"),
+        "unsafe path must be a 400 before dialling; head={head}"
+    );
+    assert!(
+        head.contains("path_traversal"),
+        "the reason must name traversal; head={head}"
+    );
+    assert_eq!(
+        upstream.received_requests().await.unwrap_or_default().len(),
+        0,
+        "no upstream request may be made for a rejected path"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

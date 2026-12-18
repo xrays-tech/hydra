@@ -794,7 +794,7 @@ impl CircuitBreaker {
 - **触发**：连续 `threshold`（默认 5）次 `on_failure` → 进 dead-set，候选选择跳过（§7.1 步骤 4）。**NB（DD-2，2026-10-09）：`threshold`/`probe_interval` 是固定默认，不可配**——无 env、无 config-file loader（`ops.md` §13.3 记实测：全仓 grep `BREAKER_THRESHOLD`/`PROBE_INTERVAL` 均为空），`[breaker]` 配置示例只是设计草图不是接线面；可用运维杠杆是 `DELETE /api/v1/breaker/{id}`。
 - **恢复**：后台探活任务每 `probe_interval`（默认 10s）对 dead provider 做轻量探测（如 `GET {endpoint}/v1/models` 或 TCP 探活）；成功 → 移出 dead-set 并清零计数；
 - **联动 DB `status=-1`**（可选，慢周期）：另设一个低频（如每 60s）任务，对长期 dead 的 provider 将其 `provider_model.status` 写 -1，供 Admin 可见；恢复时回 1。热路径不依赖此写。
-- **reload_all 不清 dead-set**：保留对真实故障的判断；provider 被 Admin 删除时同步移除其 dead/fails 条目。
+- **当前实现（2026-12-18）**：熔断按 **host**（仅 connect 类失败，摘整个 provider）与 **pair**（`5xx` / first-byte / stream-idle / 非 connect 传输失败，只摘 `(provider, model)`）两域维护；4xx（含 408/429）与 admission 容量错误不记账；无 model passthrough 不记账。`HYDRA_BREAKER_SCOPE=provider` 作为回滚把 pair 失败并回 host。探活成功清 host + 该 provider 全部 pair；`DELETE /api/v1/breaker/{id}` 清 host+cluster+全部 pair 并撤回本节点 Redis 票（节点本地）。配置快照替换时 `prune_to` 清理已删除 provider/model 并归零对应 gauge。
 
 ### 8.5 大请求体、零拷贝重放与故障转移（修订 P0-B1 / P1-C3 / 零拷贝）
 
@@ -881,10 +881,10 @@ pub struct UsageRecord {
 | Provider | 流式 usage 位置 | 字段 |
 | --- | --- | --- |
 | OpenAI 兼容 | 末尾 chunk 的 `usage`（需 `stream_options.include_usage`） | `prompt_tokens / completion_tokens / prompt_tokens_details.cached_tokens` |
-| Anthropic | `event: message_delta` 的 `usage` | `input_tokens / output_tokens / cache_read_input_tokens`（累计需累加增量） |
+| Anthropic | `event: message_delta` 的 `usage` | `input_tokens / output_tokens / cache_read_input_tokens / cache_creation_input_tokens`（累计字段；`tokens_in` = 三者输入之和） |
 | 通用 JSON | `"usage"` 兜底 | 归一为 tokens_in/tokens_out/cache_hit_tokens |
 
-- 归一：`tokens_in = usage.prompt_tokens ?? usage.input_tokens`；`tokens_out = usage.completion_tokens ?? usage.output_tokens`；`cache_hit_tokens = usage.prompt_tokens_details.cached_tokens ?? usage.cache_read_input_tokens ?? usage.cached_tokens`；**不计算 total**；
+- 归一：OpenAI/通用 `tokens_in = usage.prompt_tokens ?? usage.input_tokens`；Anthropic `tokens_in = input_tokens + cache_read_input_tokens + cache_creation_input_tokens`（官方总输入）；`tokens_out = completion_tokens ?? output_tokens`；`cache_hit_tokens = prompt_tokens_details.cached_tokens ?? cache_read_input_tokens ?? cached_tokens`；**不计算 total**；
 - `data: [DONE]` 终止：`memchr` 扫描即可识别；
 - 非流式 JSON：逐 chunk 累积进 `ctx.json_buf`，`end_of_stream` 时**一次** `memchr` + 反序列化；
 - schema 由 `selected.provider` 推断（路由时记入 CTX），scanner 按之选归一分支；
@@ -1422,7 +1422,8 @@ UPDATE config_revision SET version = version + 1 WHERE id = 1;
 | `hydra_auth_decisions_total` | counter | tenant, verdict(allowed/denied), source(hit/miss/local) | 认证判定 |
 | `hydra_auth_upstream_error_total` | counter | tenant | 认证回源故障 |
 | `hydra_auth_cache_size` | gauge | — | 认证缓存条目数 |
-| `hydra_breaker_dead` | gauge | provider | 当前 dead-set 大小（按 provider） |
+| `hydra_breaker_dead` | gauge | provider | 聚合 dead（host 或任一 pair dead） |
+| `hydra_breaker_pair_dead` | gauge | provider, model | 该 `(provider, model)` pair 是否 dead |
 | `hydra_breaker_state_transitions_total` | counter | provider, to(dead/alive) | 熔断状态翻转 |
 | `hydra_limit_rejected_total` | counter | tenant, role, dim(count/token) | 限流拒绝 |
 | `hydra_sni_host_mismatch_total` | counter | — | SNI/Host 不一致（§12.3） |

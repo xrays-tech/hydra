@@ -279,26 +279,32 @@ impl ProviderGate {
     /// alive until they drain). Logs an INFO once per distinct new policy and
     /// counts the resize in `hydra_admission_resizes_total`.
     fn resize_to(&self, provider_id: &str, policy: ConcurrencyPolicy) -> Arc<GateGeneration> {
-        let current = self.current.load_full();
-        if current.matches(policy) {
-            return current;
+        loop {
+            let current = self.current.load_full();
+            if current.matches(policy) {
+                return current;
+            }
+            let next = Arc::new(GateGeneration::new(policy));
+            let previous = self.current.compare_and_swap(&current, Arc::clone(&next));
+            if Arc::ptr_eq(&*previous, &current) {
+                tracing::info!(
+                    target: "hydra::admission",
+                    provider = provider_id,
+                    enforced_max_concurrency = current.max_concurrency,
+                    configured_max_concurrency = policy.max_concurrency,
+                    enforced_max_queue_depth = current.queue_capacity,
+                    configured_max_queue_depth = policy.max_queue_depth,
+                    enforced_queue_wait_timeout_ms = current.wait_timeout_ms,
+                    configured_queue_wait_timeout_ms = policy.queue_wait_timeout_ms,
+                    "admission gate resized on hot-reload: it now enforces the new limits (D-14); \
+                     in-flight requests finish under the old cap"
+                );
+                crate::admin::metrics::record_admission_resize(provider_id);
+                return next;
+            }
+            // Another requester won the swap; retry against the installed
+            // generation (which may already match the requested policy).
         }
-        let next = Arc::new(GateGeneration::new(policy));
-        self.current.store(next.clone());
-        tracing::info!(
-            target: "hydra::admission",
-            provider = provider_id,
-            enforced_max_concurrency = current.max_concurrency,
-            configured_max_concurrency = policy.max_concurrency,
-            enforced_max_queue_depth = current.queue_capacity,
-            configured_max_queue_depth = policy.max_queue_depth,
-            enforced_queue_wait_timeout_ms = current.wait_timeout_ms,
-            configured_queue_wait_timeout_ms = policy.queue_wait_timeout_ms,
-            "admission gate resized on hot-reload: it now enforces the new limits (D-14); \
-             in-flight requests finish under the old cap"
-        );
-        crate::admin::metrics::record_admission_resize(provider_id);
-        next
     }
 }
 
@@ -354,6 +360,13 @@ impl AdmissionControl {
     #[must_use]
     pub fn len(&self) -> usize {
         self.gates.len()
+    }
+
+    /// Drop gates for providers no longer present in the live config. In-flight
+    /// permits keep their old semaphore alive; only new acquires are affected.
+    pub fn prune_to(&self, live: &std::collections::HashSet<String>) {
+        self.gates
+            .retain(|provider_id, _| live.contains(provider_id));
     }
 
     /// Whether the controller holds no gates.
@@ -477,6 +490,9 @@ impl AdmissionControl {
     ) -> Result<Permit, AdmissionError> {
         // 1. Unlimited opt-out: do not gate this provider.
         if policy.max_concurrency == 0 {
+            // A provider switched back to unlimited must not keep advertising
+            // a stale cap.
+            self.gates.remove(provider_id);
             return Ok(Permit::Passthrough);
         }
 

@@ -126,11 +126,14 @@ echo "$err_out"
 # nothing else would notice. Only the two values that cannot live in a template
 # (this instance's URL and token) are injected.
 INIT_CFG="$SCRATCH/init-config.json"
-HYDRA_IT_BASE_URL="$BASE_URL" HYDRA_IT_TOKEN="$TOKEN" python3 - "$INIT_CFG" <<'PYCFG'
+HYDRA_IT_BASE_URL="$BASE_URL" HYDRA_IT_TOKEN="$TOKEN" \
+HYDRA_IT_DATA_URL="http://127.0.0.1:${DATA_PORT}" \
+python3 - "$INIT_CFG" <<'PYCFG'
 import json, os, sys
 cfg = json.load(open("environment/config.example.json"))
 cfg["admin_url"] = os.environ["HYDRA_IT_BASE_URL"]
 cfg["admin_token"] = os.environ["HYDRA_IT_TOKEN"]
+cfg["data_url"] = os.environ["HYDRA_IT_DATA_URL"]
 json.dump(cfg, open(sys.argv[1], "w"), indent=2)
 print(f"[it-crud] init config from the shipped template: "
       f"{len(cfg.get('providers', []))} provider(s), tenant={cfg.get('tenant', {}).get('id')}")

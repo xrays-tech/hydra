@@ -85,6 +85,7 @@ const UNVERIFIED_OK = records(process.env.CDD_UNVERIFIED_OK, [
   ['HYDRA_TRUSTED_PROXIES', 'documented default is empty; the code splits a list, no scalar fallback'],
   ['HYDRA_TENANT_API', 'documented default `on`; the code parses it as a boolean master switch'],
   ['HYDRA_SESSION_AFFINITY', 'documented default `on`; the code parses a vocabulary (`off`/`false`/`0` select the no-session-header path, anything else keeps `on`) — there is no scalar fallback to compare'],
+  ['HYDRA_BREAKER_SCOPE', 'documented default `pair`; the code parses a vocabulary (`provider` selects the legacy provider-wide rollback, anything else keeps `pair`) — there is no scalar fallback to compare'],
   // Phase 2: the URL has ONE code owner per backend, selected at COMPILE time by the
   // `db-postgres`/`db-mysql` feature. There is no single literal to compare: a `db-postgres` build
   // and a `db-mysql` build fall back to DIFFERENT hosts/schemes. The runbook documents both URLs

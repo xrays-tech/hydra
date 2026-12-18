@@ -245,7 +245,7 @@ fn resolve_impl(
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut excluded: Vec<ExcludedCandidate> = Vec::new();
     for pid in intersection {
-        if breaker.is_dead(&pid) {
+        if breaker.dead_tier(&pid, model_key).is_some() {
             excluded.push(ExcludedCandidate {
                 provider_id: pid,
                 reason: ExclusionReason::BreakerDead,
@@ -456,7 +456,7 @@ fn accessible_models_impl(
             .filter_map(|pid| {
                 let pid = pid.as_str();
                 let p = cfg.providers.get(pid)?;
-                if p.weight <= 0 || breaker.is_dead(pid) {
+                if p.weight <= 0 || breaker.dead_tier(pid, model_key).is_some() {
                     return None;
                 }
                 if !cfg

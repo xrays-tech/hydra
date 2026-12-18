@@ -393,6 +393,80 @@ async fn per_provider_isolation() {
     assert_eq!(ac.len(), 2, "two independent gates");
 }
 
+/// M1 (audit 2026-12-15): concurrent acquires racing a policy resize must share
+/// ONE new semaphore. Before the CAS fix each caller installed its own, so
+/// cap=2 admitted more than two permits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_policy_resize_admits_at_most_the_new_cap() {
+    let old = policy(1, 0, 0);
+    let new = policy(2, 0, 0);
+    for round in 0..10 {
+        let ac = AdmissionControl::new();
+        let _hold = ac.acquire("p_race", old).await.expect("old gate");
+        let barrier = Arc::new(tokio::sync::Barrier::new(64));
+        let mut handles = Vec::new();
+        for _ in 0..64 {
+            let ac = ac.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                ac.acquire("p_race", new).await
+            }));
+        }
+        let mut permits = Vec::new();
+        for h in handles {
+            if let Ok(Ok(p)) = h.await {
+                permits.push(p);
+            }
+        }
+        assert!(
+            permits.len() <= 2,
+            "round {round}: concurrent resize admitted {} new permits for cap=2",
+            permits.len()
+        );
+        assert_eq!(
+            ac.snapshot()[0].max_concurrency,
+            2,
+            "round {round}: snapshot must report the installed cap"
+        );
+    }
+}
+
+/// Switching a provider back to `max_concurrency=0` drops the old gate so
+/// `snapshot()` does not keep advertising a stale cap.
+#[tokio::test]
+async fn unlimited_policy_drops_an_existing_gate() {
+    let ac = AdmissionControl::new();
+    let _held = ac
+        .acquire("p_zero", policy(2, 4, 100))
+        .await
+        .expect("gated acquire");
+    assert_eq!(ac.len(), 1);
+    let p = ac
+        .acquire("p_zero", policy(0, 0, 0))
+        .await
+        .expect("unlimited acquire");
+    assert!(matches!(p, Permit::Passthrough));
+    assert_eq!(ac.len(), 0, "zero-cap acquire must drop the stale gate");
+    assert!(ac.snapshot().is_empty());
+}
+
+/// A deleted provider's gate is pruned on the next snapshot change. A permit
+/// held across the prune keeps its old semaphore alive until it drops.
+#[tokio::test]
+async fn prune_drops_deleted_provider_gates_but_held_permits_drain() {
+    let ac = AdmissionControl::new();
+    let held = ac
+        .acquire("p_gone", policy(1, 0, 0))
+        .await
+        .expect("gated acquire");
+    let live = std::collections::HashSet::from(["p_live".to_string()]);
+    ac.prune_to(&live);
+    assert_eq!(ac.len(), 0, "deleted provider gate must be pruned");
+    drop(held);
+    assert!(ac.snapshot().is_empty());
+}
+
 /// A configuration change must be APPLIED, and the split "enforced vs configured"
 /// view must reflect that (decision item D-14, implemented 2026-10-09).
 ///

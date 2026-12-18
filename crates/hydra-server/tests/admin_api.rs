@@ -1887,8 +1887,24 @@ async fn breaker_inspect_and_reset() {
         None,
     )
     .await;
+    state.breaker.on_pair_failure("p1", "m1");
+    state.breaker.on_pair_failure("p1", "m1");
     let v: serde_json::Value = r.json().await.expect("json");
     assert!(v["dead"].as_array().unwrap().iter().any(|x| x == "p1"));
+    let r = req(
+        port,
+        reqwest::Method::GET,
+        "/api/v1/breaker",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let v: serde_json::Value = r.json().await.expect("json");
+    assert!(v["dead_pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["provider_id"] == "p1" && x["model_key"] == "m1"));
 
     // Manual reset.
     let r = req(
@@ -1903,6 +1919,10 @@ async fn breaker_inspect_and_reset() {
     let v: serde_json::Value = r.json().await.expect("json");
     assert_eq!(v["reset"], "p1");
     assert_eq!(v["was_dead"], true);
+    assert_eq!(v["was_local_dead"], true);
+    assert_eq!(v["was_cluster_dead"], false);
+    assert_eq!(v["was_pair_dead"], true);
+    assert!(v["dead_pairs"].as_array().unwrap().is_empty());
     assert!(!state.breaker.is_dead("p1"));
 }
 
